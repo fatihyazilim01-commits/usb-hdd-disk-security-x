@@ -945,34 +945,100 @@ impl GpCanvas {
         }
     }
 
-    pub fn draw_next_track_icon(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
-        let tx_l = cx - sz * 0.36;
-        let tx_r = cx + sz * 0.14;
-        let ty = sz * 0.36;
+    /// Draws a prominent animated waving Turkish Flag with official Crescent & Star proportions.
+    pub fn draw_waving_turkish_flag(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        anim_time: f32,
+    ) {
+        const SLICES: usize = 28;
+        if w <= 16.0 || h <= 10.0 {
+            return;
+        }
+        let wave_amp = h * 0.105;
+        let phase = anim_time * 4.6;
+        let base_red: u32 = 0xFFE3_0A17;
+        let lit_red: u32 = 0xFFFF_2E3B;
+        let shade_red: u32 = 0xFF98_0610;
+
+        // Silver flagpole + gold finial ball
+        let pole_x = x - 3.0;
+        self.fill_round_rect(pole_x, y - 1.5, 2.4, h + 10.0, 1.2, 0xFFAE_B8C7);
+        self.fill_ellipse(pole_x - 1.4, y - 5.0, 5.2, 5.2, 0xFFFB_BF24);
+
+        let shade_at = |u: f32| -> u32 {
+            let slope = (u * 5.2 - phase).cos() * u;
+            if slope >= 0.0 {
+                lerp_argb(base_red, lit_red, (slope * 0.55).min(1.0))
+            } else {
+                lerp_argb(base_red, shade_red, ((-slope) * 0.72).min(1.0))
+            }
+        };
+
+        let slice_w = (w / SLICES as f32) + 0.65;
+        for i in 0..SLICES {
+            let u = (i as f32 + 0.5) / SLICES as f32;
+            let sx = x + (i as f32) * (w / SLICES as f32);
+            let dy = (u * 5.2 - phase).sin() * wave_amp * u;
+            let col = shade_at(u);
+            self.fill_rect(sx, y + dy, slice_w, h, col);
+        }
+
+        // Official Crescent (Hilal) riding the wave at u = 0.36
+        let u_cres = 0.36;
+        let dy_cres = (u_cres * 5.2 - phase).sin() * wave_amp * u_cres;
+        let cx_cres = x + w * u_cres;
+        let cy_cres = y + h * 0.50 + dy_cres;
+        let r_out = h * 0.255;
+        let r_in = r_out * 0.80;
+        self.fill_ellipse(
+            cx_cres - r_out,
+            cy_cres - r_out,
+            r_out * 2.0,
+            r_out * 2.0,
+            0xFFFF_FFFF,
+        );
+        self.fill_ellipse(
+            (cx_cres + r_out * 0.26) - r_in,
+            cy_cres - r_in,
+            r_in * 2.0,
+            r_in * 2.0,
+            shade_at(u_cres),
+        );
+
+        // Official 5-Pointed Star (Yıldız) riding the wave at u = 0.64
+        let u_star = 0.64;
+        let dy_star = (u_star * 5.2 - phase).sin() * wave_amp * u_star;
+        let sx_star = x + w * u_star;
+        let sy_star = y + h * 0.50 + dy_star;
+        let sr_out = h * 0.128;
+        let sr_in = sr_out * 0.382;
         unsafe {
             let mut path: *mut GpPath = null_mut();
             if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
-                GdipAddPathLine(path, tx_l, cy - ty, tx_r, cy);
-                GdipAddPathLine(path, tx_r, cy, tx_l, cy + ty);
+                let mut pts: [(f32, f32); 10] = [(0.0, 0.0); 10];
+                for k in 0..10 {
+                    // Point vertex toward crescent (PI rotation)
+                    let angle = std::f32::consts::PI + (k as f32) * (std::f32::consts::PI / 5.0);
+                    let rad = if k % 2 == 0 { sr_out } else { sr_in };
+                    pts[k] = (sx_star + rad * angle.cos(), sy_star + rad * angle.sin());
+                }
+                for k in 0..10 {
+                    let next = (k + 1) % 10;
+                    GdipAddPathLine(path, pts[k].0, pts[k].1, pts[next].0, pts[next].1);
+                }
                 GdipClosePathFigure(path);
                 let mut brush: *mut GpSolidFill = null_mut();
-                if GdipCreateSolidFill(argb, &mut brush) == 0 && !brush.is_null() {
+                if GdipCreateSolidFill(0xFFFF_FFFF, &mut brush) == 0 && !brush.is_null() {
                     GdipFillPath(self.graphics, brush as *mut GpBrush, path);
                     GdipDeleteBrush(brush as *mut GpBrush);
                 }
                 GdipDeletePath(path);
             }
         }
-        let bar_w = (sz * 0.16).max(2.0);
-        let bar_h = sz * 0.72;
-        self.fill_round_rect(
-            cx + sz * 0.22,
-            cy - bar_h * 0.5,
-            bar_w,
-            bar_h,
-            bar_w * 0.4,
-            argb,
-        );
     }
 
     /// Demoscene Mirrored Segmented-LED Spectrum + Glowing Center Oscilloscope Visualizer.

@@ -27,7 +27,6 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub enable_ui_sounds: bool,
     pub dev_music_path: Option<String>,
-    pub dev_track_index: usize,
     pub theme: crate::ui::theme::ThemeId,
 }
 
@@ -42,7 +41,6 @@ impl Default for AppSettings {
             enable_manifest_on_protect: false,
             enable_ui_sounds: true,
             dev_music_path: None,
-            dev_track_index: 0,
             theme: crate::ui::theme::ThemeId::MidnightCyan,
         }
     }
