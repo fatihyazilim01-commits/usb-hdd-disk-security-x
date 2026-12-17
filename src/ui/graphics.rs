@@ -1,23 +1,27 @@
-use std::mem::zeroed;
+use crate::ui::theme;
 use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHICON, GdipCreateFont,
-    GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
-    GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
-    GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDisposeImage, GdipDrawImageRectI, GdipDrawPath, GdipDrawString,
-    GdipFillPath, GdipFillRectangle, GdipSetSmoothingMode, GdipSetStringFormatAlign,
-    GdipSetStringFormatLineAlign, GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpBitmap, GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpPath,
-    GpPen, GpSolidFill, GpStringFormat, RectF, StringAlignmentCenter, StringAlignmentNear,
-    UnitPixel,
+    GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateBitmapFromHICON,
+    GdipCreateFont, GdipCreateFontFamilyFromName, GdipCreateFromHDC,
+    GdipCreateLineBrushFromRect, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill,
+    GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
+    GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage,
+    GdipDrawImageRectI, GdipDrawLine, GdipDrawPath, GdipDrawString, GdipFillEllipse, GdipFillPath,
+    GdipFillRectangle, GdipSetPenLineJoin, GdipSetSmoothingMode, GdipSetStringFormatAlign,
+    GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
+    GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap,
+    GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen, GpSolidFill,
+    GpStringFormat, LinearGradientModeVertical, RectF, StringAlignmentCenter, StringAlignmentNear,
+    StringTrimmingEllipsisCharacter, UnitPixel, WrapModeTileFlipXY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
 const SMOOTHING_MODE_HIGH_QUALITY: i32 = 4;
 const TEXT_RENDERING_CLEAR_TYPE: i32 = 5;
 const FILL_MODE_ALTERNATE: i32 = 0;
+const STRING_FORMAT_FLAGS_NO_WRAP: i32 = 0x1000;
+const LINE_JOIN_ROUND: i32 = 2;
 
 pub struct GdiplusGuard {
     token: usize,
@@ -76,11 +80,44 @@ impl GpCanvas {
     }
 
     pub fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, argb: u32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
         unsafe {
             let mut brush: *mut GpSolidFill = null_mut();
             if GdipCreateSolidFill(argb, &mut brush) == 0 && !brush.is_null() {
                 GdipFillRectangle(self.graphics, brush as *mut GpBrush, x, y, w, h);
                 GdipDeleteBrush(brush as *mut GpBrush);
+            }
+        }
+    }
+
+    pub fn fill_rect_gradient(&self, x: f32, y: f32, w: f32, h: f32, top: u32, bottom: u32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let rect = RectF {
+                X: x,
+                Y: y,
+                Width: w,
+                Height: h,
+            };
+            let mut brush: *mut GpLineGradient = null_mut();
+            if GdipCreateLineBrushFromRect(
+                &rect,
+                top,
+                bottom,
+                LinearGradientModeVertical,
+                WrapModeTileFlipXY,
+                &mut brush,
+            ) == 0
+                && !brush.is_null()
+            {
+                GdipFillRectangle(self.graphics, brush as *mut GpBrush, x, y, w, h);
+                GdipDeleteBrush(brush as *mut GpBrush);
+            } else {
+                self.fill_rect(x, y, w, h, top);
             }
         }
     }
@@ -98,6 +135,50 @@ impl GpCanvas {
             if GdipCreateSolidFill(argb, &mut brush) == 0 && !brush.is_null() {
                 GdipFillPath(self.graphics, brush as *mut GpBrush, path);
                 GdipDeleteBrush(brush as *mut GpBrush);
+            }
+            GdipDeletePath(path);
+        }
+    }
+
+    pub fn fill_round_rect_gradient(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        top: u32,
+        bottom: u32,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let path = create_round_rect_path(x, y, w, h, radius);
+            if path.is_null() {
+                return;
+            }
+            let rect = RectF {
+                X: x,
+                Y: y,
+                Width: w,
+                Height: h,
+            };
+            let mut brush: *mut GpLineGradient = null_mut();
+            if GdipCreateLineBrushFromRect(
+                &rect,
+                top,
+                bottom,
+                LinearGradientModeVertical,
+                WrapModeTileFlipXY,
+                &mut brush,
+            ) == 0
+                && !brush.is_null()
+            {
+                GdipFillPath(self.graphics, brush as *mut GpBrush, path);
+                GdipDeleteBrush(brush as *mut GpBrush);
+            } else {
+                self.fill_round_rect(x, y, w, h, radius, top);
             }
             GdipDeletePath(path);
         }
@@ -130,6 +211,151 @@ impl GpCanvas {
         }
     }
 
+    pub fn fill_ellipse(&self, x: f32, y: f32, w: f32, h: f32, argb: u32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let mut brush: *mut GpSolidFill = null_mut();
+            if GdipCreateSolidFill(argb, &mut brush) == 0 && !brush.is_null() {
+                GdipFillEllipse(self.graphics, brush as *mut GpBrush, x, y, w, h);
+                GdipDeleteBrush(brush as *mut GpBrush);
+            }
+        }
+    }
+
+    pub fn draw_toggle_switch(&self, x: f32, y: f32, w: f32, h: f32, checked: bool, enabled: bool) {
+        let track_col = if !enabled {
+            theme::BTN_DISABLED
+        } else if checked {
+            theme::GRAD_CYAN_TOP
+        } else {
+            theme::BORDER_CARD
+        };
+        self.fill_round_rect(x, y, w, h, h * 0.5, track_col);
+        self.draw_round_rect(
+            x,
+            y,
+            w,
+            h,
+            h * 0.5,
+            if checked && enabled {
+                theme::BORDER_ACTIVE
+            } else {
+                theme::BORDER_SUBTLE
+            },
+            1.0,
+        );
+        let pad = (h * 0.16).max(2.0);
+        let knob_d = h - pad * 2.0;
+        let knob_x = if checked { x + w - pad - knob_d } else { x + pad };
+        let knob_col = if enabled {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_MUTED
+        };
+        self.fill_ellipse(knob_x, y + pad, knob_d, knob_d, knob_col);
+    }
+
+    pub fn draw_shield_glyph(&self, x: f32, y: f32, size: f32, accent: u32, locked: bool, pending: bool) {
+        unsafe {
+            let mut path: *mut GpPath = null_mut();
+            if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) != 0 || path.is_null() {
+                return;
+            }
+            let cx = x + size * 0.5;
+            let top = y + size * 0.08;
+            let shoulder_y = y + size * 0.22;
+            let mid_y = y + size * 0.58;
+            let bot = y + size * 0.92;
+            let left = x + size * 0.14;
+            let right = x + size * 0.86;
+
+            GdipAddPathLine(path, cx, top, right, shoulder_y);
+            GdipAddPathLine(path, right, shoulder_y, right - size * 0.04, mid_y);
+            GdipAddPathLine(path, right - size * 0.04, mid_y, cx, bot);
+            GdipAddPathLine(path, cx, bot, left + size * 0.04, mid_y);
+            GdipAddPathLine(path, left + size * 0.04, mid_y, left, shoulder_y);
+            GdipClosePathFigure(path);
+
+            let fill_argb = (accent & 0x00FF_FFFF) | 0x2A00_0000;
+            let mut brush: *mut GpSolidFill = null_mut();
+            if GdipCreateSolidFill(fill_argb, &mut brush) == 0 && !brush.is_null() {
+                GdipFillPath(self.graphics, brush as *mut GpBrush, path);
+                GdipDeleteBrush(brush as *mut GpBrush);
+            }
+            let mut pen: *mut GpPen = null_mut();
+            if GdipCreatePen1(accent, (size * 0.065).max(1.5), UnitPixel, &mut pen) == 0
+                && !pen.is_null()
+            {
+                GdipSetPenLineJoin(pen, LINE_JOIN_ROUND);
+                GdipDrawPath(self.graphics, pen, path);
+                GdipDeletePen(pen);
+            }
+            GdipDeletePath(path);
+
+            // Inner status glyph (checkmark if locked, clock/dot if pending, X/open if unlocked)
+            let mut inner_pen: *mut GpPen = null_mut();
+            if GdipCreatePen1(accent, (size * 0.08).max(1.6), UnitPixel, &mut inner_pen) == 0
+                && !inner_pen.is_null()
+            {
+                if locked {
+                    GdipDrawLine(
+                        self.graphics,
+                        inner_pen,
+                        x + size * 0.34,
+                        y + size * 0.50,
+                        x + size * 0.46,
+                        y + size * 0.62,
+                    );
+                    GdipDrawLine(
+                        self.graphics,
+                        inner_pen,
+                        x + size * 0.46,
+                        y + size * 0.62,
+                        x + size * 0.67,
+                        y + size * 0.39,
+                    );
+                } else if pending {
+                    GdipDrawLine(
+                        self.graphics,
+                        inner_pen,
+                        cx,
+                        y + size * 0.36,
+                        cx,
+                        y + size * 0.52,
+                    );
+                    GdipDrawLine(
+                        self.graphics,
+                        inner_pen,
+                        cx,
+                        y + size * 0.52,
+                        x + size * 0.62,
+                        y + size * 0.58,
+                    );
+                } else {
+                    GdipDrawLine(
+                        self.graphics,
+                        inner_pen,
+                        x + size * 0.38,
+                        y + size * 0.38,
+                        x + size * 0.62,
+                        y + size * 0.62,
+                    );
+                    GdipDrawLine(
+                        self.graphics,
+                        inner_pen,
+                        x + size * 0.62,
+                        y + size * 0.38,
+                        x + size * 0.38,
+                        y + size * 0.62,
+                    );
+                }
+                GdipDeletePen(inner_pen);
+            }
+        }
+    }
+
     pub fn draw_text(
         &self,
         text: &str,
@@ -143,7 +369,40 @@ impl GpCanvas {
         center_h: bool,
         center_v: bool,
     ) {
-        if self.family.is_null() || text.is_empty() {
+        self.draw_text_ex(text, x, y, w, h, size_px, bold, argb, center_h, center_v, false);
+    }
+
+    pub fn draw_text_ellipsis(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        bold: bool,
+        argb: u32,
+        center_h: bool,
+        center_v: bool,
+    ) {
+        self.draw_text_ex(text, x, y, w, h, size_px, bold, argb, center_h, center_v, true);
+    }
+
+    fn draw_text_ex(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        bold: bool,
+        argb: u32,
+        center_h: bool,
+        center_v: bool,
+        single_line_ellipsis: bool,
+    ) {
+        if self.family.is_null() || text.is_empty() || w <= 0.0 || h <= 0.0 {
             return;
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -178,6 +437,10 @@ impl GpCanvas {
                         StringAlignmentNear
                     },
                 );
+                if single_line_ellipsis {
+                    GdipSetStringFormatFlags(fmt, STRING_FORMAT_FLAGS_NO_WRAP);
+                    GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
+                }
                 let rect = RectF {
                     X: x,
                     Y: y,
@@ -240,9 +503,4 @@ unsafe fn create_round_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) ->
     GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
     GdipClosePathFigure(path);
     path
-}
-
-#[allow(dead_code)]
-pub fn zero_rectf() -> RectF {
-    unsafe { zeroed() }
 }

@@ -13,7 +13,8 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS,
-    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
@@ -83,7 +84,33 @@ pub fn verify_sha256_bytes(data: &[u8], expected_hex: &str) -> bool {
     actual.eq_ignore_ascii_case(expected_hex.trim())
 }
 
+#[derive(Debug, Clone)]
+pub enum UpdateProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    VerifyingHash,
+    Applying,
+}
+
+pub fn progress_ratio(downloaded: u64, total: Option<u64>) -> Option<f32> {
+    let t = total?;
+    if t == 0 {
+        return None;
+    }
+    Some((downloaded as f32 / t as f32).clamp(0.0, 1.0))
+}
+
 fn http_get_bytes(url: &str, accept_header: Option<&str>) -> Result<Vec<u8>, String> {
+    http_get_bytes_with_progress(url, accept_header, |_, _| {})
+}
+
+fn http_get_bytes_with_progress<F>(
+    url: &str,
+    accept_header: Option<&str>,
+    mut on_progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let mut wide_url = to_wide_null(url);
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 2048];
@@ -221,7 +248,30 @@ fn http_get_bytes(url: &str, accept_header: Option<&str>) -> Result<Vec<u8>, Str
         return Err(format!("GitHub API HTTP {status_code} döndürdü."));
     }
 
-    let mut body = Vec::new();
+    let mut content_len: u32 = 0;
+    let mut len_size: u32 = size_of::<u32>() as u32;
+    let total_bytes: Option<u64> = unsafe {
+        if WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            &mut content_len as *mut u32 as *mut _,
+            &mut len_size,
+            null_mut(),
+        ) != 0
+            && content_len > 0
+        {
+            Some(content_len as u64)
+        } else {
+            None
+        }
+    };
+
+    let mut body = match total_bytes {
+        Some(t) if t <= 64 * 1024 * 1024 => Vec::with_capacity(t as usize),
+        _ => Vec::new(),
+    };
+    on_progress(0, total_bytes);
     loop {
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(req, &mut avail) } == 0 {
@@ -247,6 +297,7 @@ fn http_get_bytes(url: &str, accept_header: Option<&str>) -> Result<Vec<u8>, Str
             break;
         }
         body.extend_from_slice(&chunk[..read_bytes as usize]);
+        on_progress(body.len() as u64, total_bytes);
     }
 
     Ok(body)
@@ -317,6 +368,16 @@ pub fn check_latest_release(
 }
 
 pub fn download_and_apply_update(release: &ReleaseInfo) -> Result<(), String> {
+    download_and_apply_update_with_progress(release, |_| {})
+}
+
+pub fn download_and_apply_update_with_progress<F>(
+    release: &ReleaseInfo,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(UpdateProgress),
+{
     let exe_url = release
         .exe_download_url
         .as_deref()
@@ -326,11 +387,17 @@ pub fn download_and_apply_update(release: &ReleaseInfo) -> Result<(), String> {
         .as_deref()
         .unwrap_or("UsbHddDiskSecurityX.exe");
 
-    let exe_bytes = http_get_bytes(exe_url, Some("application/octet-stream"))?;
+    let exe_bytes = http_get_bytes_with_progress(exe_url, Some("application/octet-stream"), |d, t| {
+        on_progress(UpdateProgress::Downloading {
+            downloaded: d,
+            total: t,
+        });
+    })?;
     if exe_bytes.len() < 64 * 1024 || &exe_bytes[..2] != b"MZ" {
         return Err("İndirilen dosya geçerli bir Windows çalıştırılabilir dosyası değil.".to_string());
     }
 
+    on_progress(UpdateProgress::VerifyingHash);
     if let Some(sums_url) = release.sums_download_url.as_deref() {
         let sums_bytes = http_get_bytes(sums_url, Some("text/plain"))?;
         let sums_text = String::from_utf8_lossy(&sums_bytes);
@@ -345,13 +412,21 @@ pub fn download_and_apply_update(release: &ReleaseInfo) -> Result<(), String> {
         }
     }
 
+    on_progress(UpdateProgress::Applying);
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Mevcut exe yolu alınamadı: {e}"))?;
     let backup_exe = PathBuf::from(format!("{}.bak", current_exe.display()));
     let temp_new = PathBuf::from(format!("{}.new", current_exe.display()));
 
-    fs::write(&temp_new, &exe_bytes)
-        .map_err(|e| format!("Yeni güncelleme dosyası yazılamadı: {e}"))?;
+    if let Err(e) = fs::write(&temp_new, &exe_bytes) {
+        if e.raw_os_error() == Some(19) || e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(
+                "Programın bulunduğu USB salt-okunur kilitli olduğu için güncelleme yazılamadı. Önce diski Bakım Moduna alıp 'Tekrar Dene'ye basın."
+                    .to_string(),
+            );
+        }
+        return Err(format!("Yeni güncelleme dosyası yazılamadı: {e}"));
+    }
     let _ = fs::remove_file(&backup_exe);
 
     fs::rename(&current_exe, &backup_exe).map_err(|e| {
@@ -431,5 +506,13 @@ mod tests {
         let parsed = parse_sha256_sums(&sums, "UsbHddDiskSecurityX.exe").unwrap();
         assert!(verify_sha256_bytes(sample, &parsed));
         assert!(!verify_sha256_bytes(b"tampered", &parsed));
+    }
+
+    #[test]
+    fn progress_ratio_clamps_properly() {
+        assert_eq!(progress_ratio(0, None), None);
+        assert_eq!(progress_ratio(50, Some(0)), None);
+        assert_eq!(progress_ratio(50, Some(100)), Some(0.5));
+        assert_eq!(progress_ratio(150, Some(100)), Some(1.0));
     }
 }

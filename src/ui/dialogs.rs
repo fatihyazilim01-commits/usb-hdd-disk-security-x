@@ -1,7 +1,8 @@
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, GetStockObject, HFONT, DEFAULT_GUI_FONT,
+    CreateFontW, CreateSolidBrush, DeleteObject, GetStockObject, SetBkColor, SetTextColor, HBRUSH,
+    HDC, HFONT, DEFAULT_GUI_FONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
@@ -11,9 +12,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, BM_CLICK, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, IDC_ARROW, IDOK,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_CREATE, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
+
+const DARK_DLG_BG_COLORREF: u32 = 0x002E_1A11; // BGR for #111A2E
+const DARK_DLG_FG_COLORREF: u32 = 0x00FC_FAF8; // BGR for #F8FAFC
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -51,6 +55,7 @@ struct InputDialogState {
     edit1: HWND,
     edit2: HWND,
     font: HFONT,
+    dark_brush: HBRUSH,
     accepted: bool,
     result1: String,
     result2: String,
@@ -100,6 +105,7 @@ unsafe extern "system" fn input_dlg_proc(
             } else {
                 GetStockObject(DEFAULT_GUI_FONT)
             };
+            state.dark_brush = CreateSolidBrush(DARK_DLG_BG_COLORREF);
 
             let static_cls = to_wide_null("STATIC");
             let edit_cls = to_wide_null("EDIT");
@@ -245,6 +251,29 @@ unsafe extern "system" fn input_dlg_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_CTLCOLORDLG => {
+            let state_ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *mut InputDialogState;
+            if !state_ptr.is_null() && (*state_ptr).dark_brush != 0 {
+                return (*state_ptr).dark_brush;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORSTATIC => {
+            let state_ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *mut InputDialogState;
+            if !state_ptr.is_null() && (*state_ptr).dark_brush != 0 {
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, DARK_DLG_FG_COLORREF);
+                SetBkColor(hdc, DARK_DLG_BG_COLORREF);
+                return (*state_ptr).dark_brush;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CLOSE => {
             DestroyWindow(hwnd);
             0
@@ -259,6 +288,10 @@ unsafe extern "system" fn input_dlg_proc(
                 if state.font != 0 {
                     DeleteObject(state.font);
                     state.font = 0;
+                }
+                if state.dark_brush != 0 {
+                    DeleteObject(state.dark_brush);
+                    state.dark_brush = 0;
                 }
             }
             PostQuitMessage(0);
@@ -324,6 +357,7 @@ pub fn prompt_two_inputs(
         edit1: 0,
         edit2: 0,
         font: 0,
+        dark_brush: 0,
         accepted: false,
         result1: String::new(),
         result2: String::new(),

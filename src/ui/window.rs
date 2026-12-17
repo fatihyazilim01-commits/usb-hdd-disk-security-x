@@ -6,12 +6,14 @@ use crate::core::integrity::{create_and_save_manifest, verify_manifest};
 use crate::core::pin::{generate_salt_hex, hash_pin, verify_pin};
 use crate::core::safety::{classify_protection_mode, collect_sibling_lockable_drives};
 use crate::core::types::{
-    BootMediaKind, DriveInfo, PartitionStyle, ProtectionMode, ThreatScanReport, UpdateCheckResult,
-    VaccineStatus,
+    BootMediaKind, DriveInfo, PartitionStyle, ProtectionMode, ReleaseInfo, ThreatScanReport,
+    UpdateCheckResult, VaccineStatus,
 };
-use crate::core::updater::{check_latest_release, download_and_apply_update};
+use crate::core::updater::{
+    check_latest_release, download_and_apply_update_with_progress, progress_ratio, UpdateProgress,
+};
 use crate::core::vaccine::{apply_autorun_vaccine, clean_drive_threats, scan_drive_threats};
-use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_info, show_warn};
+use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_warn};
 use crate::ui::graphics::{GdiplusGuard, GpCanvas};
 use crate::ui::theme::{self, scale, scalef};
 use std::collections::VecDeque;
@@ -32,16 +34,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetProcessDPIAware, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG,
-    SW_SHOW, WM_APP, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetProcessDPIAware, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
+    LR_SHARED, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_CREATE, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
-
 const WM_APP_WORKER_DONE: u32 = WM_APP + 10;
 const DBT_DEVICEARRIVAL_EVT: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE_EVT: usize = 0x8004;
@@ -60,6 +61,8 @@ enum ActionId {
     ScanThreats,
     CleanThreats,
     ApplyVaccine,
+    RetryMandatoryUpdate,
+    ExitApp,
     SelectDrive(usize),
 }
 
@@ -79,6 +82,27 @@ impl HitBox {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LogTone {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+struct LogEntry {
+    tone: LogTone,
+    text: String,
+}
+
+struct MandatoryUpdateState {
+    release: ReleaseInfo,
+    stage_text: String,
+    downloaded: u64,
+    total: Option<u64>,
+    failed_error: Option<String>,
+}
+
 enum WorkerEvent {
     DrivesRefreshed(Vec<DriveInfo>),
     ProtectionFinished(Result<String, String>),
@@ -90,7 +114,11 @@ enum WorkerEvent {
     },
     CleanFinished(Result<String, String>),
     VaccineFinished(Result<VaccineStatus, String>),
-    UpdateChecked(Result<UpdateCheckResult, String>),
+    UpdateChecked {
+        silent_startup: bool,
+        result: Result<UpdateCheckResult, String>,
+    },
+    UpdateProgress(UpdateProgress),
     UpdateApplied(Result<(), String>),
 }
 
@@ -102,23 +130,27 @@ struct AppState {
     settings: AppSettings,
     drives: Vec<DriveInfo>,
     selected_idx: usize,
+    scroll_offset: usize,
     busy: bool,
     busy_label: String,
     last_scan: Option<(char, ThreatScanReport)>,
-    logs: VecDeque<String>,
+    logs: VecDeque<LogEntry>,
     hitboxes: Vec<HitBox>,
     hovered_action: Option<ActionId>,
     tracking_mouse: bool,
     big_icon: HICON,
+    mandatory_update: Option<MandatoryUpdateState>,
 }
 
 impl AppState {
-    fn push_log(&mut self, msg: impl Into<String>) {
-        let s = msg.into();
-        if self.logs.len() >= 12 {
+    fn push_log(&mut self, tone: LogTone, msg: impl Into<String>) {
+        if self.logs.len() >= 10 {
             self.logs.pop_front();
         }
-        self.logs.push_back(s);
+        self.logs.push_back(LogEntry {
+            tone,
+            text: msg.into(),
+        });
     }
 
     fn selected_drive(&self) -> Option<&DriveInfo> {
@@ -137,7 +169,7 @@ fn format_bytes(bytes: u64) -> String {
     const TB: f64 = GB * 1024.0;
     let b = bytes as f64;
     if b >= TB {
-        format!("{:.2} TB", b / TB)
+        format!("{:.1} TB", b / TB)
     } else if b >= GB {
         format!("{:.1} GB", b / GB)
     } else if b >= MB {
@@ -157,7 +189,6 @@ fn enable_dpi_awareness_compat() {
             if let Some(proc) = GetProcAddress(user32, fn_name.as_ptr()) {
                 type SetCtxFn = unsafe extern "system" fn(isize) -> i32;
                 let f: SetCtxFn = std::mem::transmute(proc);
-                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
                 if f(-4isize) != 0 {
                     return;
                 }
@@ -208,7 +239,6 @@ fn enable_dark_titlebar_compat(hwnd: HWND) {
             type DwmSetFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
             let f: DwmSetFn = std::mem::transmute(proc);
             let enabled: i32 = 1;
-            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win10 20H1+/Win11) and 19 (older Win10)
             let _ = f(hwnd, 20, &enabled as *const i32 as *const c_void, 4);
             let _ = f(hwnd, 19, &enabled as *const i32 as *const c_void, 4);
         }
@@ -226,7 +256,7 @@ fn post_worker_event(hwnd: HWND, ev: WorkerEvent) {
 }
 
 fn trigger_refresh(state: &mut AppState) {
-    if state.busy {
+    if state.busy || state.mandatory_update.is_some() {
         return;
     }
     state.busy = true;
@@ -238,6 +268,51 @@ fn trigger_refresh(state: &mut AppState) {
     std::thread::spawn(move || {
         let drives = enumerate_usb_drives();
         post_worker_event(hwnd, WorkerEvent::DrivesRefreshed(drives));
+    });
+}
+
+fn trigger_update_check(state: &mut AppState, silent_startup: bool) {
+    if !state.settings.is_github_configured() {
+        return;
+    }
+    let owner = state.settings.github_owner.clone();
+    let repo = state.settings.github_repo.clone();
+    let hwnd = state.hwnd;
+    if !silent_startup {
+        state.busy = true;
+        state.busy_label = "Güncelleme kontrol ediliyor...".to_string();
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+    std::thread::spawn(move || {
+        let res = check_latest_release(&owner, &repo, APP_VERSION);
+        post_worker_event(
+            hwnd,
+            WorkerEvent::UpdateChecked {
+                silent_startup,
+                result: res,
+            },
+        );
+    });
+}
+
+fn start_mandatory_update(state: &mut AppState, rel: ReleaseInfo) {
+    state.busy = false;
+    state.busy_label.clear();
+    state.mandatory_update = Some(MandatoryUpdateState {
+        release: rel.clone(),
+        stage_text: format!("v{} indiriliyor...", rel.version),
+        downloaded: 0,
+        total: None,
+        failed_error: None,
+    });
+    let hwnd = state.hwnd;
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+
+    std::thread::spawn(move || {
+        let res = download_and_apply_update_with_progress(&rel, |prog| {
+            post_worker_event(hwnd, WorkerEvent::UpdateProgress(prog));
+        });
+        post_worker_event(hwnd, WorkerEvent::UpdateApplied(res));
     });
 }
 
@@ -253,8 +328,8 @@ fn verify_pin_if_configured(state: &AppState) -> bool {
     };
     let Some(entered) = prompt_single_input(
         state.hwnd,
-        "PIN Doğrulama — USB HDD DISK SECURITY X",
-        "Korumayı kaldırmak için Yönetici PIN kodunu girin:",
+        "Yönetici PIN — USB HDD DISK SECURITY X",
+        "Kilidi açmak için Yönetici PIN kodunu girin:",
         "",
         true,
     ) else {
@@ -273,6 +348,21 @@ fn verify_pin_if_configured(state: &AppState) -> bool {
 }
 
 fn handle_action(state: &mut AppState, action: ActionId) {
+    if state.mandatory_update.is_some() {
+        match action {
+            ActionId::RetryMandatoryUpdate => {
+                if let Some(rel) = state.mandatory_update.as_ref().map(|m| m.release.clone()) {
+                    start_mandatory_update(state, rel);
+                }
+            }
+            ActionId::ExitApp => unsafe {
+                DestroyWindow(state.hwnd);
+            },
+            _ => {}
+        }
+        return;
+    }
+
     match action {
         ActionId::SelectDrive(idx) => {
             if idx < state.drives.len() {
@@ -301,7 +391,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                     state.settings.pin_salt_hex = None;
                     state.settings.pin_hash_hex = None;
                     let _ = save_settings(&state.settings);
-                    state.push_log("PIN kilidi kaldırıldı.");
+                    state.push_log(LogTone::Info, "Yönetici PIN kilidi kaldırıldı.");
                     unsafe { InvalidateRect(state.hwnd, null(), 0) };
                     return;
                 }
@@ -328,7 +418,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 state.settings.pin_salt_hex = Some(salt);
                 state.settings.pin_hash_hex = Some(hash);
                 match save_settings(&state.settings) {
-                    Ok(_) => state.push_log("Yönetici PIN kodu kaydedildi."),
+                    Ok(_) => state.push_log(LogTone::Success, "Yönetici PIN kodu kaydedildi."),
                     Err(e) => show_warn(state.hwnd, "Ayar Hatası", &e),
                 }
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
@@ -358,16 +448,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                     return;
                 }
             }
-            let owner = state.settings.github_owner.clone();
-            let repo = state.settings.github_repo.clone();
-            state.busy = true;
-            state.busy_label = "GitHub üzerinden güncelleme kontrol ediliyor...".to_string();
-            let hwnd = state.hwnd;
-            unsafe { InvalidateRect(hwnd, null(), 0) };
-            std::thread::spawn(move || {
-                let res = check_latest_release(&owner, &repo, APP_VERSION);
-                post_worker_event(hwnd, WorkerEvent::UpdateChecked(res));
-            });
+            trigger_update_check(state, false);
         }
         ActionId::ToggleProtect => {
             if state.busy {
@@ -382,13 +463,12 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             if !enable && !verify_pin_if_configured(state) {
                 return;
             }
-
             if enable
                 && drive.partition_style == PartitionStyle::Mbr
                 && !ask_yes_no(
                     state.hwnd,
                     "MBR Disk Uyarısı",
-                    "Bu USB disk MBR bölüm düzeninde.\n\nMBR salt-okunur kilidi bu bilgisayarda Windows Defender ve virüsleri durdurur ancak başka bir bilgisayara takıldığında Windows otomatik salt-okunur bağlamaz (bunun için GPT gerekir).\n\nDevam etmek istiyor musunuz?",
+                    "Bu USB disk MBR bölüm düzeninde.\n\nMBR salt-okunur kilidi bu bilgisayarda Defender ve virüsleri durdurur ancak başka bilgisayarda taşınabilir tam koruma için GPT gerekir.\n\nDevam edilsin mi?",
                 )
             {
                 return;
@@ -417,21 +497,19 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 return;
             };
             let siblings = collect_sibling_lockable_drives(&state.drives, &drive);
-            let any_unlocked = siblings
+            let enable = siblings
                 .iter()
                 .any(|s| !classify_protection_mode(s).is_protected());
-            let enable = any_unlocked;
 
             if !enable && !verify_pin_if_configured(state) {
                 return;
             }
-
             if enable
                 && drive.partition_style == PartitionStyle::Mbr
                 && !ask_yes_no(
                     state.hwnd,
                     "MBR Çoklu Bölüm Uyarısı",
-                    "Bu multiboot USB disk MBR bölüm düzeninde.\n\nMBR salt-okunur kilidi bu bilgisayarda diskin tüm bölümlerini (FAT32 + NTFS) korur ve Defender/virüsleri durdurur; ancak başka bir bilgisayara takıldığında taşınabilir salt-okunur için diskin GPT olması gerekir.\n\nDevam etmek istiyor musunuz?",
+                    "Bu multiboot USB disk MBR düzeninde.\n\nMBR salt-okunur kilidi bu bilgisayarda diskin tüm bölümlerini (FAT32 + NTFS) korur; başka PC'de taşınabilir tam koruma için GPT gerekir.\n\nDevam edilsin mi?",
                 )
             {
                 return;
@@ -461,13 +539,13 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 return;
             };
             state.busy = true;
-            state.busy_label = format!("{}:\\ BLAKE3 bütünlük imzası alınıyor...", drive.letter);
+            state.busy_label = format!("{}:\\ BLAKE3 imzası hesaplanıyor...", drive.letter);
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
                 let res = create_and_save_manifest(&drive).map(|m| {
                     format!(
-                        "{}:\\ için {} dosya ({}) BLAKE3 imzası kaydedildi.",
+                        "{}:\\ — {} dosya ({}) BLAKE3 imzası kaydedildi.",
                         drive.letter,
                         m.file_count,
                         format_bytes(m.total_bytes)
@@ -484,19 +562,19 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 return;
             };
             state.busy = true;
-            state.busy_label = format!("{}:\\ BLAKE3 bütünlüğü doğrulanıyor...", drive.letter);
+            state.busy_label = format!("{}:\\ bütünlük doğrulanıyor...", drive.letter);
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
                 let res = verify_manifest(&drive).map(|rep| {
                     if rep.is_clean() {
                         format!(
-                            "TEMİZ: {}:\\ üzerindeki {} dosyanın tamamı doğrulandı; değişiklik veya yabancı dosya yok.",
+                            "TEMİZ ({}:\\): {} dosyanın tamamı doğrulandı; değişiklik yok.",
                             drive.letter, rep.clean_count
                         )
                     } else {
                         format!(
-                            "UYARI ({}:\\): {} temiz, {} değiştirilmiş, {} yeni eklenmiş, {} eksik dosya!",
+                            "UYARI ({}:\\): {} temiz, {} değişmiş, {} eklenmiş, {} eksik!",
                             drive.letter,
                             rep.clean_count,
                             rep.modified.len(),
@@ -533,11 +611,11 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 return;
             };
             if drive.volume_is_read_only {
-                show_warn(
-                    state.hwnd,
-                    "Disk Korumalı",
-                    "Tehdit temizlemek için önce Bakım Modunu (kilidi kaldır) açmalısınız.",
+                state.push_log(
+                    LogTone::Warn,
+                    "Temizlik için önce Bakım Modunu (kilidi kaldır) açın.",
                 );
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 return;
             }
             let report = match &state.last_scan {
@@ -545,13 +623,15 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 _ => match scan_drive_threats(&drive.root_path) {
                     Ok(r) => r,
                     Err(e) => {
-                        show_warn(state.hwnd, "Tarama Hatası", &e);
+                        state.push_log(LogTone::Error, format!("Tarama hatası: {e}"));
+                        unsafe { InvalidateRect(state.hwnd, null(), 0) };
                         return;
                     }
                 },
             };
             if report.is_clean() {
-                show_info(state.hwnd, "Temiz", "Bu diskte temizlenecek şüpheli öğe bulunmadı.");
+                state.push_log(LogTone::Success, format!("{}:\\ temiz; silinecek öğe yok.", drive.letter));
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 return;
             }
             state.busy = true;
@@ -561,7 +641,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             std::thread::spawn(move || {
                 let res = clean_drive_threats(&drive.root_path, &report).map(|c| {
                     format!(
-                        "{}:\\ temizlendi: {} gizli klasör görünür yapıldı, {} şüpheli dosya karantinaya taşındı.",
+                        "{}:\\ temizlendi: {} klasör açıldı, {} dosya karantinaya alındı.",
                         drive.letter, c.unhidden_folders, c.quarantined_files
                     )
                 });
@@ -576,11 +656,8 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 return;
             };
             if drive.volume_is_read_only {
-                show_warn(
-                    state.hwnd,
-                    "Disk Korumalı",
-                    "Autorun aşısı uygulamak için önce Bakım Modunu açın.",
-                );
+                state.push_log(LogTone::Warn, "Autorun aşısı için önce Bakım Modunu açın.");
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 return;
             }
             state.busy = true;
@@ -592,164 +669,208 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 post_worker_event(hwnd, WorkerEvent::VaccineFinished(res));
             });
         }
+        ActionId::RetryMandatoryUpdate | ActionId::ExitApp => {}
     }
 }
 
 fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
-    state.busy = false;
-    state.busy_label.clear();
     match ev {
         WorkerEvent::DrivesRefreshed(drives) => {
+            state.busy = false;
+            state.busy_label.clear();
             let prev_letter = state.selected_drive().map(|d| d.letter);
             state.drives = drives;
             if let Some(pl) = prev_letter {
-                if let Some(pos) = state.drives.iter().position(|d| d.letter == pl) {
-                    state.selected_idx = pos;
-                } else {
-                    state.selected_idx = 0;
-                }
+                state.selected_idx = state
+                    .drives
+                    .iter()
+                    .position(|d| d.letter == pl)
+                    .unwrap_or(0);
             } else {
                 state.selected_idx = 0;
             }
-            state.push_log(format!(
-                "Disk taraması tamamlandı: {} USB/Harici bölüm bulundu.",
-                state.drives.len()
-            ));
+            if state.scroll_offset >= state.drives.len() {
+                state.scroll_offset = 0;
+            }
+            state.push_log(
+                LogTone::Info,
+                format!("{} USB / Harici bölüm hazır.", state.drives.len()),
+            );
         }
-        WorkerEvent::ProtectionFinished(result) => match result {
-            Ok(msg) => {
-                state.push_log(msg.clone());
-                trigger_refresh(state);
-                show_info(state.hwnd, APP_NAME, &msg);
-                return;
-            }
-            Err(err) => {
-                state.push_log(format!("HATA: {err}"));
-                show_warn(state.hwnd, "Koruma İşlemi Hatası", &err);
-            }
-        },
-        WorkerEvent::SnapshotFinished(res) => match res {
-            Ok(msg) => {
-                state.push_log(msg.clone());
-                trigger_refresh(state);
-                show_info(state.hwnd, "BLAKE3 İmza Alındı", &msg);
-                return;
-            }
-            Err(e) => {
-                state.push_log(format!("İmza Hatası: {e}"));
-                show_warn(state.hwnd, "İmza Hatası", &e);
-            }
-        },
-        WorkerEvent::VerifyFinished(res) => match res {
-            Ok(msg) => {
-                state.push_log(msg.clone());
-                show_info(state.hwnd, "Bütünlük Kontrol Sonucu", &msg);
-            }
-            Err(e) => {
-                state.push_log(format!("Doğrulama Hatası: {e}"));
-                show_warn(state.hwnd, "Doğrulama Hatası", &e);
-            }
-        },
-        WorkerEvent::ScanFinished { letter, result } => match result {
-            Ok(rep) => {
-                let msg = if rep.is_clean() {
-                    if rep.legitimate_setup_autorun {
-                        format!("{letter}:\\ TEMİZ (Resmi Windows Setup autorun.inf korundu).")
-                    } else {
-                        format!("{letter}:\\ kök dizini temiz; kısayol virüsü veya dropper bulunmadı.")
-                    }
-                } else {
-                    let details: Vec<String> = rep
-                        .findings
-                        .iter()
-                        .take(5)
-                        .map(|f| format!("• {} — {}", f.name, f.description))
-                        .collect();
-                    format!(
-                        "{letter}:\\ üzerinde {} şüpheli öğe bulundu:\n{}",
-                        rep.findings.len(),
-                        details.join("\n")
-                    )
-                };
-                state.last_scan = Some((letter, rep));
-                state.push_log(msg.replace('\n', " "));
-                show_info(state.hwnd, "Tehdit Tarama Sonucu", &msg);
-            }
-            Err(e) => {
-                state.push_log(format!("Tarama Hatası: {e}"));
-                show_warn(state.hwnd, "Tarama Hatası", &e);
-            }
-        },
-        WorkerEvent::CleanFinished(res) => match res {
-            Ok(msg) => {
-                state.last_scan = None;
-                state.push_log(msg.clone());
-                show_info(state.hwnd, "Temizlik Tamamlandı", &msg);
-            }
-            Err(e) => {
-                state.push_log(format!("Temizleme Hatası: {e}"));
-                show_warn(state.hwnd, "Temizleme Hatası", &e);
-            }
-        },
-        WorkerEvent::VaccineFinished(res) => match res {
-            Ok(VaccineStatus::Applied) => {
-                let msg = "Autorun aşısı başarıyla uygulandı (salt-okunur kilitli autorun.inf klasörü).";
-                state.push_log(msg);
-                trigger_refresh(state);
-                show_info(state.hwnd, "Autorun Aşısı", msg);
-                return;
-            }
-            Ok(VaccineStatus::AlreadyVaccinated) => {
-                show_info(state.hwnd, "Autorun Aşısı", "Bu diskte zaten autorun aşısı aktif.");
-            }
-            Ok(VaccineStatus::SkippedWindowsSetup) => {
-                show_info(
-                    state.hwnd,
-                    "Windows Format USB Korundu",
-                    "Bu diskte resmi Windows Kurulum autorun.inf dosyası bulunduğu için format uyumluluğu adına aşı atlandı.",
-                );
-            }
-            Err(e) => {
-                state.push_log(format!("Aşı Hatası: {e}"));
-                show_warn(state.hwnd, "Autorun Aşısı Hatası", &e);
-            }
-        },
-        WorkerEvent::UpdateChecked(res) => match res {
-            Ok(UpdateCheckResult::UpToDate { current, latest }) => {
-                let msg = format!("Yazılım güncel (Mevcut: v{current}, Son sürüm: v{latest}).");
-                state.push_log(msg.clone());
-                show_info(state.hwnd, "Güncelleme Kontrolü", &msg);
-            }
-            Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
-                state.push_log(format!("Yeni sürüm bulundu: v{}", rel.version));
-                let question = format!(
-                    "Yeni sürüm mevcut: v{}\nMevcut sürüm: v{}\n\nİndirilip otomatik olarak güncellensin mi?",
-                    rel.version, APP_VERSION
-                );
-                if ask_yes_no(state.hwnd, "Güncelleme Mevcut", &question) {
-                    state.busy = true;
-                    state.busy_label = format!("v{} indiriliyor ve SHA-256 doğrulanıyor...", rel.version);
-                    let hwnd = state.hwnd;
-                    unsafe { InvalidateRect(hwnd, null(), 0) };
-                    std::thread::spawn(move || {
-                        let apply_res = download_and_apply_update(&rel);
-                        post_worker_event(hwnd, WorkerEvent::UpdateApplied(apply_res));
-                    });
+        WorkerEvent::ProtectionFinished(res) => {
+            state.busy = false;
+            state.busy_label.clear();
+            match res {
+                Ok(msg) => {
+                    state.push_log(LogTone::Success, msg);
+                    trigger_refresh(state);
                     return;
                 }
+                Err(err) => {
+                    state.push_log(LogTone::Error, format!("Hata: {err}"));
+                    show_warn(state.hwnd, "Koruma İşlemi Hatası", &err);
+                }
             }
-            Err(e) => {
-                state.push_log(format!("Güncelleme kontrolü: {e}"));
-                show_warn(state.hwnd, "Güncelleme Kontrolü", &e);
+        }
+        WorkerEvent::SnapshotFinished(res) => {
+            state.busy = false;
+            state.busy_label.clear();
+            match res {
+                Ok(msg) => {
+                    state.push_log(LogTone::Success, msg);
+                    trigger_refresh(state);
+                    return;
+                }
+                Err(e) => state.push_log(LogTone::Error, format!("İmza hatası: {e}")),
             }
-        },
-        WorkerEvent::UpdateApplied(res) => match res {
-            Ok(_) => {}
-            Err(e) => {
-                state.push_log(format!("Güncelleme Hatası: {e}"));
-                show_warn(state.hwnd, "Güncelleme Hatası", &e);
+        }
+        WorkerEvent::VerifyFinished(res) => {
+            state.busy = false;
+            state.busy_label.clear();
+            match res {
+                Ok(msg) => {
+                    let tone = if msg.starts_with("TEMİZ") {
+                        LogTone::Success
+                    } else {
+                        LogTone::Warn
+                    };
+                    state.push_log(tone, msg);
+                }
+                Err(e) => state.push_log(LogTone::Error, format!("Doğrulama hatası: {e}")),
             }
-        },
+        }
+        WorkerEvent::ScanFinished { letter, result } => {
+            state.busy = false;
+            state.busy_label.clear();
+            match result {
+                Ok(rep) => {
+                    if rep.is_clean() {
+                        let msg = if rep.legitimate_setup_autorun {
+                            format!("{letter}:\\ temiz (Resmi Windows Kurulum autorun.inf korundu).")
+                        } else {
+                            format!("{letter}:\\ kök dizini temiz; kısayol virüsü bulunmadı.")
+                        };
+                        state.push_log(LogTone::Success, msg);
+                    } else {
+                        let names: Vec<&str> = rep
+                            .findings
+                            .iter()
+                            .take(3)
+                            .map(|f| f.name.as_str())
+                            .collect();
+                        state.push_log(
+                            LogTone::Warn,
+                            format!(
+                                "{letter}:\\ üzerinde {} şüpheli öğe: {}",
+                                rep.findings.len(),
+                                names.join(", ")
+                            ),
+                        );
+                    }
+                    state.last_scan = Some((letter, rep));
+                }
+                Err(e) => state.push_log(LogTone::Error, format!("Tarama hatası: {e}")),
+            }
+        }
+        WorkerEvent::CleanFinished(res) => {
+            state.busy = false;
+            state.busy_label.clear();
+            match res {
+                Ok(msg) => {
+                    state.last_scan = None;
+                    state.push_log(LogTone::Success, msg);
+                }
+                Err(e) => state.push_log(LogTone::Error, format!("Temizleme hatası: {e}")),
+            }
+        }
+        WorkerEvent::VaccineFinished(res) => {
+            state.busy = false;
+            state.busy_label.clear();
+            match res {
+                Ok(VaccineStatus::Applied) => {
+                    state.push_log(LogTone::Success, "Autorun.inf koruma aşısı uygulandı.");
+                    trigger_refresh(state);
+                    return;
+                }
+                Ok(VaccineStatus::AlreadyVaccinated) => {
+                    state.push_log(LogTone::Info, "Diskte autorun aşısı zaten aktif.");
+                }
+                Ok(VaccineStatus::SkippedWindowsSetup) => {
+                    state.push_log(
+                        LogTone::Info,
+                        "Windows Kurulum USB autorun.inf dosyası korunduğu için aşı atlandı.",
+                    );
+                }
+                Err(e) => state.push_log(LogTone::Error, format!("Aşı hatası: {e}")),
+            }
+        }
+        WorkerEvent::UpdateChecked {
+            silent_startup,
+            result,
+        } => {
+            if !silent_startup {
+                state.busy = false;
+                state.busy_label.clear();
+            }
+            match result {
+                Ok(UpdateCheckResult::UpToDate { current, latest }) => {
+                    state.push_log(
+                        LogTone::Success,
+                        format!("Yazılım güncel (v{current} • Son: v{latest})."),
+                    );
+                }
+                Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
+                    state.push_log(
+                        LogTone::Warn,
+                        format!("Zorunlu güncelleme v{} başlatıldı...", rel.version),
+                    );
+                    start_mandatory_update(state, rel);
+                    return;
+                }
+                Err(e) => {
+                    if silent_startup {
+                        state.push_log(
+                            LogTone::Info,
+                            "Çevrimdışı mod — yerel koruma kalkanı aktif.",
+                        );
+                    } else {
+                        state.push_log(LogTone::Warn, format!("Güncelleme kontrolü: {e}"));
+                    }
+                }
+            }
+        }
+        WorkerEvent::UpdateProgress(prog) => {
+            if let Some(m) = state.mandatory_update.as_mut() {
+                match prog {
+                    UpdateProgress::Downloading { downloaded, total } => {
+                        m.downloaded = downloaded;
+                        m.total = total;
+                        m.stage_text = match total {
+                            Some(t) if t > 0 => format!(
+                                "İndiriliyor: {} / {}",
+                                format_bytes(downloaded),
+                                format_bytes(t)
+                            ),
+                            _ => format!("İndiriliyor: {}", format_bytes(downloaded)),
+                        };
+                    }
+                    UpdateProgress::VerifyingHash => {
+                        m.stage_text = "SHA-256 güvenlik imzası doğrulanıyor...".to_string();
+                    }
+                    UpdateProgress::Applying => {
+                        m.stage_text = "Uygulama güncelleniyor ve yeniden başlatılıyor...".to_string();
+                    }
+                }
+            }
+        }
+        WorkerEvent::UpdateApplied(res) => {
+            if let Err(e) = res {
+                if let Some(m) = state.mandatory_update.as_mut() {
+                    m.failed_error = Some(e);
+                    m.stage_text = "Zorunlu güncelleme tamamlanamadı.".to_string();
+                }
+            }
+        }
     }
     unsafe { InvalidateRect(state.hwnd, null(), 0) };
 }
@@ -788,14 +909,14 @@ fn draw_button(
         w as f32,
         h as f32,
         radius,
-        border_color,
+        if is_hovered { theme::BORDER_ACTIVE } else { border_color },
         1.0,
     );
-    canvas.draw_text(
+    canvas.draw_text_ellipsis(
         label,
-        x as f32,
+        (x + 4) as f32,
         y as f32,
-        w as f32,
+        (w - 8) as f32,
         h as f32,
         font_px,
         true,
@@ -813,10 +934,304 @@ fn draw_button(
     });
 }
 
+fn draw_gradient_cta(
+    canvas: &GpCanvas,
+    hitboxes: &mut Vec<HitBox>,
+    hovered: Option<ActionId>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    action: ActionId,
+    top_normal: u32,
+    bot_normal: u32,
+    top_hover: u32,
+    bot_hover: u32,
+    enabled: bool,
+    font_px: f32,
+    radius: f32,
+) {
+    let is_hovered = enabled && hovered == Some(action);
+    if !enabled {
+        canvas.fill_round_rect(
+            x as f32,
+            y as f32,
+            w as f32,
+            h as f32,
+            radius,
+            theme::BTN_DISABLED,
+        );
+        canvas.draw_round_rect(
+            x as f32,
+            y as f32,
+            w as f32,
+            h as f32,
+            radius,
+            theme::BORDER_SUBTLE,
+            1.0,
+        );
+    } else {
+        let (t, b) = if is_hovered {
+            (top_hover, bot_hover)
+        } else {
+            (top_normal, bot_normal)
+        };
+        canvas.fill_round_rect_gradient(x as f32, y as f32, w as f32, h as f32, radius, t, b);
+    }
+    canvas.draw_text_ellipsis(
+        label,
+        (x + 6) as f32,
+        y as f32,
+        (w - 12) as f32,
+        h as f32,
+        font_px,
+        true,
+        if enabled { theme::TEXT_DARK } else { theme::TEXT_MUTED },
+        true,
+        true,
+    );
+    hitboxes.push(HitBox {
+        x,
+        y,
+        w,
+        h,
+        action,
+        enabled,
+    });
+}
+
+fn draw_micro_pill(
+    canvas: &GpCanvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+    bg: u32,
+    fg: u32,
+    border: u32,
+    font_px: f32,
+    radius: f32,
+) {
+    canvas.fill_round_rect(x as f32, y as f32, w as f32, h as f32, radius, bg);
+    canvas.draw_round_rect(x as f32, y as f32, w as f32, h as f32, radius, border, 1.0);
+    canvas.draw_text_ellipsis(
+        text,
+        x as f32,
+        y as f32,
+        w as f32,
+        h as f32,
+        font_px,
+        true,
+        fg,
+        true,
+        true,
+    );
+}
+
+fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
+    let Some(m) = &state.mandatory_update else {
+        return;
+    };
+    let dpi = state.dpi;
+
+    // Clear all underlying hitboxes so user cannot bypass mandatory update
+    state.hitboxes.clear();
+
+    // Dim backdrop
+    canvas.fill_rect(0.0, 0.0, w as f32, h as f32, theme::BG_OVERLAY);
+
+    let card_w = scale(440, dpi).min(w - scale(32, dpi));
+    let card_h = if m.failed_error.is_some() {
+        scale(264, dpi)
+    } else {
+        scale(216, dpi)
+    };
+    let cx = (w - card_w) / 2;
+    let cy = (h - card_h) / 2;
+
+    canvas.fill_round_rect(
+        cx as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(12.0, dpi),
+        theme::BG_CARD,
+    );
+    canvas.draw_round_rect(
+        cx as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(12.0, dpi),
+        theme::BORDER_ACTIVE,
+        1.4,
+    );
+
+    let pad = scale(22, dpi);
+    let ix = cx + pad;
+    let iy = cy + scale(20, dpi);
+    let isz = scale(32, dpi);
+    canvas.draw_hicon(state.big_icon, ix, iy, isz, isz);
+
+    let tx = ix + isz + scale(12, dpi);
+    canvas.draw_text_ellipsis(
+        "ZORUNLU GÜNCELLEME",
+        tx as f32,
+        iy as f32,
+        (card_w - pad * 2 - isz - scale(12, dpi)) as f32,
+        scale(20, dpi) as f32,
+        scalef(15.0, dpi),
+        true,
+        theme::TEXT_PRIMARY,
+        false,
+        true,
+    );
+
+    let ver_pill = format!("v{}  →  v{}", APP_VERSION, m.release.version);
+    draw_micro_pill(
+        canvas,
+        tx,
+        iy + scale(22, dpi),
+        scale(128, dpi),
+        scale(19, dpi),
+        &ver_pill,
+        theme::ACCENT_CYAN_SOFT,
+        theme::ACCENT_CYAN,
+        theme::BORDER_ACTIVE,
+        scalef(10.5, dpi),
+        scalef(5.0, dpi),
+    );
+
+    let stage_y = iy + scale(54, dpi);
+    canvas.draw_text_ellipsis(
+        &m.stage_text,
+        ix as f32,
+        stage_y as f32,
+        (card_w - pad * 2) as f32,
+        scale(20, dpi) as f32,
+        scalef(12.0, dpi),
+        false,
+        if m.failed_error.is_some() {
+            theme::DANGER_RED
+        } else {
+            theme::TEXT_SECONDARY
+        },
+        false,
+        true,
+    );
+
+    // Progress bar
+    let bar_y = stage_y + scale(28, dpi);
+    let bar_w = card_w - pad * 2;
+    let bar_h = scale(10, dpi);
+    canvas.fill_round_rect(
+        ix as f32,
+        bar_y as f32,
+        bar_w as f32,
+        bar_h as f32,
+        scalef(5.0, dpi),
+        theme::BORDER_SUBTLE,
+    );
+
+    let ratio = if m.failed_error.is_some() {
+        0.0
+    } else if m.stage_text.contains("doğrulanıyor") || m.stage_text.contains("yeniden") {
+        1.0
+    } else {
+        progress_ratio(m.downloaded, m.total).unwrap_or(0.35)
+    };
+    if ratio > 0.0 {
+        let fill_w = ((bar_w as f32) * ratio).max(scale(14, dpi) as f32);
+        canvas.fill_round_rect_gradient(
+            ix as f32,
+            bar_y as f32,
+            fill_w,
+            bar_h as f32,
+            scalef(5.0, dpi),
+            theme::GRAD_CYAN_HOVER_TOP,
+            theme::GRAD_CYAN_BOT,
+        );
+    }
+
+    if let Some(err) = &m.failed_error {
+        let err_y = bar_y + scale(18, dpi);
+        canvas.draw_text(
+            err,
+            ix as f32,
+            err_y as f32,
+            bar_w as f32,
+            scale(48, dpi) as f32,
+            scalef(11.0, dpi),
+            false,
+            theme::TEXT_SECONDARY,
+            false,
+            false,
+        );
+
+        let btn_y = cy + card_h - scale(48, dpi);
+        let btn_h = scale(32, dpi);
+        let gap = scale(10, dpi);
+        let retry_w = (bar_w - gap) * 2 / 3;
+        let exit_w = bar_w - gap - retry_w;
+
+        draw_gradient_cta(
+            canvas,
+            &mut state.hitboxes,
+            state.hovered_action,
+            ix,
+            btn_y,
+            retry_w,
+            btn_h,
+            "Tekrar Dene",
+            ActionId::RetryMandatoryUpdate,
+            theme::GRAD_CYAN_TOP,
+            theme::GRAD_CYAN_BOT,
+            theme::GRAD_CYAN_HOVER_TOP,
+            theme::GRAD_CYAN_HOVER_BOT,
+            true,
+            scalef(12.5, dpi),
+            scalef(7.0, dpi),
+        );
+        draw_button(
+            canvas,
+            &mut state.hitboxes,
+            state.hovered_action,
+            ix + retry_w + gap,
+            btn_y,
+            exit_w,
+            btn_h,
+            "Çıkış",
+            ActionId::ExitApp,
+            theme::BTN_SEC_BG,
+            theme::BTN_SEC_HOVER,
+            theme::TEXT_PRIMARY,
+            theme::BORDER_CARD,
+            true,
+            scalef(12.5, dpi),
+            scalef(7.0, dpi),
+        );
+    } else {
+        canvas.draw_text_ellipsis(
+            "Güncelleme tamamlandığında uygulama otomatik olarak yeniden başlayacaktır.",
+            ix as f32,
+            (bar_y + scale(20, dpi)) as f32,
+            bar_w as f32,
+            scale(22, dpi) as f32,
+            scalef(11.0, dpi),
+            false,
+            theme::TEXT_MUTED,
+            false,
+            true,
+        );
+    }
+}
+
 fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
     let dpi = state.dpi;
-    let w = state.client_w.max(640);
-    let h = state.client_h.max(480);
+    let w = state.client_w.max(680);
+    let h = state.client_h.max(440);
 
     state.hitboxes.clear();
 
@@ -824,11 +1239,11 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         return;
     };
 
-    // Main background
-    canvas.fill_rect(0.0, 0.0, w as f32, h as f32, theme::BG_MAIN);
+    // Gradient main background
+    canvas.fill_rect_gradient(0.0, 0.0, w as f32, h as f32, theme::BG_TOP, theme::BG_BOTTOM);
 
-    // Header bar
-    let header_h = scale(68, dpi);
+    // Slim Header Bar (50px)
+    let header_h = scale(50, dpi);
     canvas.fill_rect(0.0, 0.0, w as f32, header_h as f32, theme::BG_HEADER);
     canvas.fill_rect(
         0.0,
@@ -838,50 +1253,56 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         theme::BORDER_SUBTLE,
     );
 
-    let pad = scale(20, dpi);
-    let icon_sz = scale(38, dpi);
+    let pad = scale(14, dpi);
+    let icon_sz = scale(26, dpi);
     let icon_y = (header_h - icon_sz) / 2;
     canvas.draw_hicon(state.big_icon, pad, icon_y, icon_sz, icon_sz);
 
-    let title_x = pad + icon_sz + scale(12, dpi);
-    canvas.draw_text(
+    let title_x = pad + icon_sz + scale(10, dpi);
+    let title_w = scale(235, dpi);
+    canvas.draw_text_ellipsis(
         APP_NAME,
         title_x as f32,
-        scale(13, dpi) as f32,
-        scale(360, dpi) as f32,
-        scale(24, dpi) as f32,
-        scalef(17.5, dpi),
+        scale(8, dpi) as f32,
+        title_w as f32,
+        scale(34, dpi) as f32,
+        scalef(14.5, dpi),
         true,
         theme::TEXT_PRIMARY,
         false,
         true,
     );
-    canvas.draw_text(
-        &format!("v{APP_VERSION}  •  Windows 7–11 Taşınabilir USB & HDD Koruma Kalkanı"),
-        title_x as f32,
-        scale(38, dpi) as f32,
-        scale(460, dpi) as f32,
-        scale(18, dpi) as f32,
-        scalef(11.5, dpi),
-        false,
-        theme::TEXT_MUTED,
-        false,
-        true,
+
+    let ver_x = title_x + title_w + scale(6, dpi);
+    let ver_w = scale(50, dpi);
+    let ver_h = scale(19, dpi);
+    draw_micro_pill(
+        &canvas,
+        ver_x,
+        (header_h - ver_h) / 2,
+        ver_w,
+        ver_h,
+        &format!("v{APP_VERSION}"),
+        theme::ACCENT_CYAN_SOFT,
+        theme::ACCENT_CYAN,
+        theme::BORDER_ACTIVE,
+        scalef(10.0, dpi),
+        scalef(5.0, dpi),
     );
 
-    // Header right buttons
-    let btn_h = scale(32, dpi);
+    // Compact top-right utility buttons
+    let btn_h = scale(28, dpi);
     let btn_y = (header_h - btn_h) / 2;
-    let upd_w = scale(126, dpi);
-    let pin_w = scale(108, dpi);
-    let ref_w = scale(92, dpi);
-    let gap = scale(8, dpi);
+    let gap = scale(6, dpi);
+    let upd_w = scale(82, dpi);
+    let pin_w = scale(68, dpi);
+    let ref_w = scale(68, dpi);
 
     let upd_x = w - pad - upd_w;
     let pin_x = upd_x - gap - pin_w;
     let ref_x = pin_x - gap - ref_w;
 
-    let not_busy = !state.busy;
+    let not_busy = !state.busy && state.mandatory_update.is_none();
     draw_button(
         &canvas,
         &mut state.hitboxes,
@@ -892,20 +1313,14 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         btn_h,
         "Yenile",
         ActionId::Refresh,
-        theme::BTN_SECONDARY,
-        theme::BTN_SECONDARY_HOVER,
+        theme::BTN_SEC_BG,
+        theme::BTN_SEC_HOVER,
         theme::TEXT_PRIMARY,
-        theme::BORDER_SUBTLE,
+        theme::BORDER_CARD,
         not_busy,
-        scalef(12.5, dpi),
-        scalef(7.0, dpi),
+        scalef(11.5, dpi),
+        scalef(6.0, dpi),
     );
-
-    let pin_lbl = if state.settings.has_pin() {
-        "PIN Aktif"
-    } else {
-        "PIN Ayarla"
-    };
     draw_button(
         &canvas,
         &mut state.hitboxes,
@@ -914,21 +1329,24 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         btn_y,
         pin_w,
         btn_h,
-        pin_lbl,
+        if state.settings.has_pin() { "PIN ✓" } else { "PIN" },
         ActionId::PinSettings,
-        theme::BTN_SECONDARY,
-        theme::BTN_SECONDARY_HOVER,
+        theme::BTN_SEC_BG,
+        theme::BTN_SEC_HOVER,
         if state.settings.has_pin() {
             theme::ACCENT_CYAN
         } else {
             theme::TEXT_PRIMARY
         },
-        theme::BORDER_SUBTLE,
+        if state.settings.has_pin() {
+            theme::BORDER_ACTIVE
+        } else {
+            theme::BORDER_CARD
+        },
         not_busy,
-        scalef(12.5, dpi),
-        scalef(7.0, dpi),
+        scalef(11.5, dpi),
+        scalef(6.0, dpi),
     );
-
     draw_button(
         &canvas,
         &mut state.hitboxes,
@@ -939,76 +1357,78 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         btn_h,
         "Güncelle",
         ActionId::CheckUpdates,
-        theme::BTN_SECONDARY,
-        theme::BTN_SECONDARY_HOVER,
+        theme::BTN_SEC_BG,
+        theme::BTN_SEC_HOVER,
         theme::TEXT_PRIMARY,
-        theme::BORDER_SUBTLE,
+        theme::BORDER_CARD,
         not_busy,
-        scalef(12.5, dpi),
-        scalef(7.0, dpi),
+        scalef(11.5, dpi),
+        scalef(6.0, dpi),
     );
 
-    // Content area geometry
-    let log_h = scale(104, dpi);
-    let content_top = header_h + scale(16, dpi);
-    let content_bottom = h - log_h - scale(16, dpi);
+    // Compact Geometry
+    let footer_h = scale(54, dpi);
+    let content_top = header_h + scale(12, dpi);
+    let content_bottom = h - footer_h - scale(12, dpi);
     let content_h = (content_bottom - content_top).max(scale(260, dpi));
 
-    let left_w = scale(300, dpi).min((w as f32 * 0.34) as i32);
+    let left_w = scale(224, dpi).min((w as f32 * 0.31) as i32);
     let left_x = pad;
-    let right_x = left_x + left_w + scale(16, dpi);
+    let right_x = left_x + left_w + scale(12, dpi);
     let right_w = w - right_x - pad;
 
-    // Left Column: Drive list header
-    canvas.draw_text(
-        "TAKILI USB & HARİCİ DİSKLER",
+    // Left Rail Header
+    canvas.draw_text_ellipsis(
+        &format!("DİSKLER ({})", state.drives.len()),
         left_x as f32,
         content_top as f32,
         left_w as f32,
-        scale(20, dpi) as f32,
-        scalef(11.0, dpi),
+        scale(18, dpi) as f32,
+        scalef(10.0, dpi),
         true,
         theme::TEXT_MUTED,
         false,
         true,
     );
 
-    let list_top = content_top + scale(26, dpi);
+    let list_top = content_top + scale(22, dpi);
     if state.drives.is_empty() {
         canvas.fill_round_rect(
             left_x as f32,
             list_top as f32,
             left_w as f32,
-            scale(140, dpi) as f32,
-            scalef(10.0, dpi),
+            scale(116, dpi) as f32,
+            scalef(8.0, dpi),
             theme::BG_CARD,
         );
         canvas.draw_round_rect(
             left_x as f32,
             list_top as f32,
             left_w as f32,
-            scale(140, dpi) as f32,
-            scalef(10.0, dpi),
+            scale(116, dpi) as f32,
+            scalef(8.0, dpi),
             theme::BORDER_SUBTLE,
             1.0,
         );
         canvas.draw_text(
-            "Takılı USB bellek veya harici HDD bulunamadı.\n\nDisk taktığınızda liste otomatik yenilenir.",
-            (left_x + scale(14, dpi)) as f32,
-            (list_top + scale(16, dpi)) as f32,
-            (left_w - scale(28, dpi)) as f32,
-            scale(110, dpi) as f32,
-            scalef(12.5, dpi),
+            "Takılı USB veya harici HDD yok.\n\nTakıldığında otomatik algılanır.",
+            (left_x + scale(12, dpi)) as f32,
+            (list_top + scale(14, dpi)) as f32,
+            (left_w - scale(24, dpi)) as f32,
+            scale(90, dpi) as f32,
+            scalef(11.5, dpi),
             false,
             theme::TEXT_MUTED,
             true,
             true,
         );
     } else {
-        let card_h = scale(86, dpi);
-        let card_gap = scale(10, dpi);
-        for (idx, d) in state.drives.iter().enumerate() {
-            let cy = list_top + (idx as i32) * (card_h + card_gap);
+        let card_h = scale(58, dpi);
+        let card_gap = scale(8, dpi);
+        let start = state.scroll_offset.min(state.drives.len().saturating_sub(1));
+        for (vis_idx, idx) in (start..state.drives.len()).enumerate() {
+            let d = &state.drives[idx];
+            let cy = list_top + (vis_idx as i32) * (card_h + card_gap);
             if cy + card_h > content_bottom {
                 break;
             }
@@ -1032,7 +1452,7 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 cy as f32,
                 left_w as f32,
                 card_h as f32,
-                scalef(10.0, dpi),
+                scalef(8.0, dpi),
                 bg,
             );
             canvas.draw_round_rect(
@@ -1040,62 +1460,65 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 cy as f32,
                 left_w as f32,
                 card_h as f32,
-                scalef(10.0, dpi),
+                scalef(8.0, dpi),
                 border,
-                if selected { 1.6 } else { 1.0 },
+                if selected { 1.4 } else { 1.0 },
             );
 
+            if selected {
+                canvas.fill_round_rect(
+                    (left_x + 1) as f32,
+                    (cy + scale(8, dpi)) as f32,
+                    scale(3, dpi) as f32,
+                    (card_h - scale(16, dpi)) as f32,
+                    scalef(2.0, dpi),
+                    theme::ACCENT_CYAN,
+                );
+            }
+
             let mode = classify_protection_mode(d);
-            let pill_col = match mode {
-                ProtectionMode::ProtectedGptPortable | ProtectionMode::ProtectedMbrLocal => {
-                    theme::SUCCESS_GREEN
-                }
-                ProtectionMode::ProtectedAclOnly | ProtectionMode::PendingRemount => {
-                    theme::WARN_AMBER
-                }
-                ProtectionMode::WritableMaintenance => theme::DANGER_RED,
-            };
-            let pill_txt = match mode {
-                ProtectionMode::ProtectedGptPortable => "KORUMALI",
-                ProtectionMode::ProtectedMbrLocal => "YEREL KİLİT",
-                ProtectionMode::ProtectedAclOnly => "ACL KİLİT",
-                ProtectionMode::PendingRemount => "ÇIKAR-TAK",
-                ProtectionMode::WritableMaintenance => "AÇIK",
+            let (dot_col, pill_txt) = match mode {
+                ProtectionMode::ProtectedGptPortable => (theme::SUCCESS_GREEN, "KİLİT"),
+                ProtectionMode::ProtectedMbrLocal => (theme::SUCCESS_GREEN, "YEREL"),
+                ProtectionMode::ProtectedAclOnly => (theme::WARN_AMBER, "ACL"),
+                ProtectionMode::PendingRemount => (theme::WARN_AMBER, "BEKLE"),
+                ProtectionMode::WritableMaintenance => (theme::DANGER_RED, "AÇIK"),
             };
 
-            let inner_pad = scale(12, dpi);
-            canvas.draw_text(
-                &format!("{}:\\  {}", d.letter, d.label),
+            let inner_pad = scale(10, dpi);
+            let pill_w = scale(48, dpi);
+            let pill_h = scale(17, dpi);
+            let pill_x = left_x + left_w - inner_pad - pill_w;
+            let pill_y = cy + scale(8, dpi);
+
+            canvas.draw_text_ellipsis(
+                &format!("{}:\\ {}", d.letter, d.label),
                 (left_x + inner_pad) as f32,
-                (cy + scale(10, dpi)) as f32,
-                (left_w - scale(105, dpi)) as f32,
-                scale(22, dpi) as f32,
-                scalef(14.0, dpi),
+                (cy + scale(7, dpi)) as f32,
+                (left_w - inner_pad * 2 - pill_w - scale(6, dpi)) as f32,
+                scale(19, dpi) as f32,
+                scalef(12.5, dpi),
                 true,
                 theme::TEXT_PRIMARY,
                 false,
                 true,
             );
 
-            let pill_w = scale(78, dpi);
-            let pill_h = scale(20, dpi);
-            let pill_x = left_x + left_w - inner_pad - pill_w;
-            let pill_y = cy + scale(11, dpi);
             canvas.fill_round_rect(
                 pill_x as f32,
                 pill_y as f32,
                 pill_w as f32,
                 pill_h as f32,
-                scalef(6.0, dpi),
-                pill_col,
+                scalef(4.0, dpi),
+                dot_col,
             );
-            canvas.draw_text(
+            canvas.draw_text_ellipsis(
                 pill_txt,
                 pill_x as f32,
                 pill_y as f32,
                 pill_w as f32,
                 pill_h as f32,
-                scalef(10.0, dpi),
+                scalef(9.5, dpi),
                 true,
                 theme::TEXT_DARK,
                 true,
@@ -1106,53 +1529,46 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 .disk_number
                 .map(|n| format!("D{n}"))
                 .unwrap_or_else(|| "USB".to_string());
-            let multi_tag = if d.is_multiboot_disk {
-                " • MULTİ"
-            } else {
-                ""
-            };
+            let multi_tag = if d.is_multiboot_disk { " • M" } else { "" };
             let sub = format!(
-                "{}{} • {} • {} • {}",
-                disk_tag,
-                multi_tag,
+                "{disk_tag}{multi_tag} • {} • {} • {}",
                 d.partition_style.display_name(),
                 d.filesystem,
                 format_bytes(d.total_bytes)
             );
-            canvas.draw_text(
+            canvas.draw_text_ellipsis(
                 &sub,
                 (left_x + inner_pad) as f32,
-                (cy + scale(36, dpi)) as f32,
+                (cy + scale(27, dpi)) as f32,
                 (left_w - inner_pad * 2) as f32,
-                scale(18, dpi) as f32,
-                scalef(11.5, dpi),
+                scale(16, dpi) as f32,
+                scalef(10.5, dpi),
                 false,
-                theme::TEXT_SECONDARY,
+                theme::TEXT_MUTED,
                 false,
                 true,
             );
 
-            // Capacity bar
-            let bar_y = cy + scale(64, dpi);
+            let bar_y = cy + scale(47, dpi);
             let bar_w = left_w - inner_pad * 2;
-            let bar_h = scale(6, dpi);
+            let bar_h = scale(4, dpi);
             canvas.fill_round_rect(
                 (left_x + inner_pad) as f32,
                 bar_y as f32,
                 bar_w as f32,
                 bar_h as f32,
-                scalef(3.0, dpi),
+                scalef(2.0, dpi),
                 theme::BORDER_SUBTLE,
             );
             if d.total_bytes > 0 {
-                let ratio = (d.used_bytes() as f64 / d.total_bytes as f64).clamp(0.02, 1.0);
+                let ratio = (d.used_bytes() as f64 / d.total_bytes as f64).clamp(0.03, 1.0);
                 let fill_w = (bar_w as f64 * ratio) as i32;
                 canvas.fill_round_rect(
                     (left_x + inner_pad) as f32,
                     bar_y as f32,
                     fill_w as f32,
                     bar_h as f32,
-                    scalef(3.0, dpi),
+                    scalef(2.0, dpi),
                     theme::ACCENT_CYAN,
                 );
             }
@@ -1163,18 +1579,18 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 w: left_w,
                 h: card_h,
                 action: ActionId::SelectDrive(idx),
-                enabled: true,
+                enabled: state.mandatory_update.is_none(),
             });
         }
     }
 
-    // Right Column: Selected Drive Control Panel
+    // Right Compact Workspace Card
     canvas.fill_round_rect(
         right_x as f32,
         content_top as f32,
         right_w as f32,
         content_h as f32,
-        scalef(12.0, dpi),
+        scalef(10.0, dpi),
         theme::BG_CARD,
     );
     canvas.draw_round_rect(
@@ -1182,63 +1598,74 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         content_top as f32,
         right_w as f32,
         content_h as f32,
-        scalef(12.0, dpi),
+        scalef(10.0, dpi),
         theme::BORDER_SUBTLE,
         1.0,
     );
 
-    let r_pad = scale(20, dpi);
+    let r_pad = scale(14, dpi);
     let rx = right_x + r_pad;
     let rw = right_w - r_pad * 2;
 
     if let Some(d) = state.selected_drive().cloned() {
         let mode = classify_protection_mode(&d);
-        let (banner_bg, banner_border, banner_fg, banner_title, banner_desc) = match mode {
-            ProtectionMode::ProtectedGptPortable => (
-                theme::SUCCESS_GREEN_BG,
-                theme::SUCCESS_GREEN,
-                theme::SUCCESS_GREEN,
-                "KORUMA AKTİF — GPT SALT-OKUNUR KALKANI",
-                "Tüm Windows 7–11 bilgisayarlarda yazma/silme kilitli. Windows Defender ve virüsler dosya silemez.",
-            ),
-            ProtectionMode::ProtectedMbrLocal => (
-                theme::SUCCESS_GREEN_BG,
-                theme::SUCCESS_GREEN,
-                theme::SUCCESS_GREEN,
-                "KORUMA AKTİF — MBR YEREL SALT-OKUNUR",
-                "Bu bilgisayarda yazma ve Defender silme engelli. Taşınabilir koruma için diski GPT öneririz.",
-            ),
-            ProtectionMode::ProtectedAclOnly => (
-                theme::WARN_AMBER_BG,
-                theme::WARN_AMBER,
-                theme::WARN_AMBER,
-                "KISMI KORUMA — SADECE NTFS İZİN KİLİDİ",
-                "Standart kullanıcı/virüs yazamaz; mutlak Defender engeli için koruma anahtarını açın.",
-            ),
-            ProtectionMode::PendingRemount => (
-                theme::WARN_AMBER_BG,
-                theme::WARN_AMBER,
-                theme::WARN_AMBER,
-                "BEKLEMEDE — DİSKİ ÇIKARIP TAKIN",
-                "Bayrak diske işlendi; açık dosya tutucular nedeniyle hacim yeniden bağlandığında kilit aktifleşecek.",
-            ),
-            ProtectionMode::WritableMaintenance => (
-                theme::DANGER_RED_BG,
-                theme::DANGER_RED,
-                theme::DANGER_RED,
-                "BAKIM MODU — DİSK YAZILABİLİR (KORUMASIZ)",
-                "Yeni program ekleyebilir veya silebilirsiniz. İşiniz bitince mutlaka korumayı tekrar açın.",
-            ),
-        };
+        let (banner_bg, banner_border, banner_fg, banner_title, banner_desc, locked_ok, pending_ok) =
+            match mode {
+                ProtectionMode::ProtectedGptPortable => (
+                    theme::SUCCESS_BG,
+                    theme::SUCCESS_GREEN,
+                    theme::SUCCESS_GREEN,
+                    "KORUMA AKTİF — GPT SALT-OKUNUR",
+                    "Defender ve virüsler dosya silemez/yazamıyor (tüm PC'lerde aktif).",
+                    true,
+                    false,
+                ),
+                ProtectionMode::ProtectedMbrLocal => (
+                    theme::SUCCESS_BG,
+                    theme::SUCCESS_GREEN,
+                    theme::SUCCESS_GREEN,
+                    "KORUMA AKTİF — MBR YEREL KİLİT",
+                    "Bu bilgisayarda silme ve yazma engelli (taşınabilir kilit için GPT önerilir).",
+                    true,
+                    false,
+                ),
+                ProtectionMode::ProtectedAclOnly => (
+                    theme::WARN_BG,
+                    theme::WARN_AMBER,
+                    theme::WARN_AMBER,
+                    "KISMI KORUMA — SADECE NTFS ACL",
+                    "Defender engeli için ana salt-okunur koruma kilidini açın.",
+                    false,
+                    true,
+                ),
+                ProtectionMode::PendingRemount => (
+                    theme::WARN_BG,
+                    theme::WARN_AMBER,
+                    theme::WARN_AMBER,
+                    "BEKLEMEDE — DİSKİ ÇIKARIP TAKIN",
+                    "Bayrak diske yazıldı; yeniden bağlandığında kilit aktifleşecek.",
+                    false,
+                    true,
+                ),
+                ProtectionMode::WritableMaintenance => (
+                    theme::DANGER_BG,
+                    theme::DANGER_RED,
+                    theme::DANGER_RED,
+                    "BAKIM MODU — YAZILABİLİR",
+                    "Program ekleyip silebilirsiniz. İşiniz bitince kilitlemeyi unutmayın.",
+                    false,
+                    false,
+                ),
+            };
 
-        let banner_y = content_top + scale(18, dpi);
-        let banner_h = scale(70, dpi);
+        let banner_y = content_top + scale(14, dpi);
+        let banner_h = scale(64, dpi);
         canvas.fill_round_rect(
             rx as f32,
             banner_y as f32,
             rw as f32,
             banner_h as f32,
-            scalef(10.0, dpi),
+            scalef(8.0, dpi),
             banner_bg,
         );
         canvas.draw_round_rect(
@@ -1246,130 +1673,160 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
             banner_y as f32,
             rw as f32,
             banner_h as f32,
-            scalef(10.0, dpi),
+            scalef(8.0, dpi),
             banner_border,
-            1.2,
+            1.1,
         );
-        canvas.draw_text(
+
+        let glyph_sz = scale(34, dpi);
+        let glyph_x = rx + scale(12, dpi);
+        let glyph_y = banner_y + (banner_h - glyph_sz) / 2;
+        canvas.draw_shield_glyph(
+            glyph_x as f32,
+            glyph_y as f32,
+            glyph_sz as f32,
+            banner_fg,
+            locked_ok,
+            pending_ok,
+        );
+
+        let txt_x = glyph_x + glyph_sz + scale(12, dpi);
+        let badge_w = scale(52, dpi);
+        let badge_h = scale(18, dpi);
+        draw_micro_pill(
+            &canvas,
+            rx + rw - scale(10, dpi) - badge_w,
+            banner_y + scale(10, dpi),
+            badge_w,
+            badge_h,
+            d.partition_style.display_name(),
+            theme::BG_CARD,
+            theme::ACCENT_CYAN,
+            theme::BORDER_CARD,
+            scalef(9.5, dpi),
+            scalef(4.0, dpi),
+        );
+
+        let txt_w = rw - (txt_x - rx) - badge_w - scale(18, dpi);
+        canvas.draw_text_ellipsis(
             banner_title,
-            (rx + scale(14, dpi)) as f32,
-            (banner_y + scale(10, dpi)) as f32,
-            (rw - scale(28, dpi)) as f32,
-            scale(22, dpi) as f32,
-            scalef(14.5, dpi),
+            txt_x as f32,
+            (banner_y + scale(9, dpi)) as f32,
+            txt_w as f32,
+            scale(20, dpi) as f32,
+            scalef(13.0, dpi),
             true,
             banner_fg,
             false,
             true,
         );
-        canvas.draw_text(
+        canvas.draw_text_ellipsis(
             banner_desc,
-            (rx + scale(14, dpi)) as f32,
-            (banner_y + scale(36, dpi)) as f32,
-            (rw - scale(28, dpi)) as f32,
-            scale(26, dpi) as f32,
-            scalef(11.5, dpi),
+            txt_x as f32,
+            (banner_y + scale(33, dpi)) as f32,
+            (rw - (txt_x - rx) - scale(10, dpi)) as f32,
+            scale(20, dpi) as f32,
+            scalef(11.0, dpi),
             false,
             theme::TEXT_SECONDARY,
             false,
             true,
         );
 
-        // Drive specs line
-        let specs_y = banner_y + banner_h + scale(14, dpi);
+        // Specs + Inline Partition Map
+        let specs_y = banner_y + banner_h + scale(12, dpi);
         let boot_tag = match d.boot_media {
-            BootMediaKind::StandardStorage => "Depolama / Program Arşivi",
-            BootMediaKind::WindowsSetupUsb => "Windows Format USB (Kurulum Uyumlu)",
-            BootMediaKind::VentoyMultiboot => "Ventoy Multiboot USB",
-            BootMediaKind::MultibootDualPartition => "Multiboot Çoklu Bölüm (FAT32 + NTFS)",
-            BootMediaKind::EfiBootPartition => "EFI Boot Bölümü (Korumalı)",
+            BootMediaKind::StandardStorage => "Arşiv",
+            BootMediaKind::WindowsSetupUsb => "Format USB",
+            BootMediaKind::VentoyMultiboot => "Ventoy",
+            BootMediaKind::MultibootDualPartition => "Multiboot",
+            BootMediaKind::EfiBootPartition => "EFI Boot",
         };
-        let disk_id_txt = d
+        let disk_id = d
             .disk_number
             .map(|n| format!("Disk {n}"))
-            .unwrap_or_else(|| "Disk ?".to_string());
-        let specs_line1 = format!(
-            "Sürücü: {}:\\ ({})   •   {}   •   Bölüm: {}   •   Dosya Sistemi: {}",
+            .unwrap_or_else(|| "USB".to_string());
+        let specs_str = format!(
+            "{}:\\ {}  •  {}  •  {}  •  {}  •  {} (Boş: {})  •  {}",
             d.letter,
             d.label,
-            disk_id_txt,
-            d.partition_style.display_name(),
-            d.filesystem
-        );
-        let specs_line2 = format!(
-            "Tür: {}   •   Kapasite: {} (Boş: {})   •   Seri: {}",
+            disk_id,
             boot_tag,
+            d.filesystem,
             format_bytes(d.total_bytes),
             format_bytes(d.free_bytes),
             d.serial_hex()
         );
-        canvas.draw_text(
-            &specs_line1,
+        canvas.draw_text_ellipsis(
+            &specs_str,
             rx as f32,
             specs_y as f32,
             rw as f32,
-            scale(20, dpi) as f32,
-            scalef(12.5, dpi),
-            true,
-            theme::TEXT_PRIMARY,
+            scale(19, dpi) as f32,
+            scalef(11.0, dpi),
             false,
-            true,
-        );
-        canvas.draw_text(
-            &specs_line2,
-            rx as f32,
-            (specs_y + scale(22, dpi)) as f32,
-            rw as f32,
-            scale(20, dpi) as f32,
-            scalef(11.5, dpi),
-            false,
-            theme::TEXT_MUTED,
+            theme::TEXT_SECONDARY,
             false,
             true,
         );
 
-        let mut next_y = specs_y + scale(52, dpi);
+        let mut next_y = specs_y + scale(26, dpi);
         if d.disk_partitions.len() >= 2 {
-            let parts_txt: Vec<String> = d
-                .disk_partitions
-                .iter()
-                .map(|p| {
-                    let who = match p.drive_letter {
-                        Some(l) => format!("{l}:\\"),
-                        None => "Gizli".to_string(),
-                    };
-                    let fs_or_role = if p.is_efi_or_boot_helper {
-                        "EFI/Yardımcı".to_string()
+            let mut px = rx;
+            let py = next_y;
+            let ph = scale(20, dpi);
+            let pgap = scale(6, dpi);
+            for p in &d.disk_partitions {
+                let who = match p.drive_letter {
+                    Some(l) => format!("{l}:\\"),
+                    None => "Gizli".to_string(),
+                };
+                let role = if p.is_efi_or_boot_helper {
+                    "EFI ✓".to_string()
+                } else {
+                    p.filesystem.clone().unwrap_or_else(|| "Bölüm".to_string())
+                };
+                let chip_txt = format!("{}: {} {}", p.partition_number, who, role);
+                let chip_w = scale(88, dpi).min(rx + rw - px);
+                if chip_w < scale(54, dpi) {
+                    break;
+                }
+                let is_curr = p.drive_letter == Some(d.letter);
+                draw_micro_pill(
+                    &canvas,
+                    px,
+                    py,
+                    chip_w,
+                    ph,
+                    &chip_txt,
+                    if is_curr {
+                        theme::ACCENT_CYAN_SOFT
                     } else {
-                        p.filesystem.clone().unwrap_or_else(|| "Bölüm".to_string())
-                    };
-                    format!("[{}: {} {}]", p.partition_number, who, fs_or_role)
-                })
-                .collect();
-            let map_line = format!(
-                "{} Haritası ({} Bölüm): {}",
-                disk_id_txt,
-                d.disk_partition_count,
-                parts_txt.join(" • ")
-            );
-            canvas.draw_text(
-                &map_line,
-                rx as f32,
-                next_y as f32,
-                rw as f32,
-                scale(20, dpi) as f32,
-                scalef(11.0, dpi),
-                true,
-                theme::ACCENT_CYAN,
-                false,
-                true,
-            );
+                        theme::BTN_SEC_BG
+                    },
+                    if p.is_efi_or_boot_helper {
+                        theme::SUCCESS_GREEN
+                    } else if is_curr {
+                        theme::ACCENT_CYAN
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                    if is_curr {
+                        theme::BORDER_ACTIVE
+                    } else {
+                        theme::BORDER_SUBTLE
+                    },
+                    scalef(9.5, dpi),
+                    scalef(5.0, dpi),
+                );
+                px += chip_w + pgap;
+            }
             next_y += scale(28, dpi);
         }
 
-        // Primary toggle row (supports multi-partition FAT32 + NTFS locking)
+        // Primary Gradient CTA Row
         let toggle_y = next_y;
-        let toggle_h = scale(44, dpi);
+        let toggle_h = scale(38, dpi);
         let can_toggle = not_busy && !d.is_efi_or_reserved;
         let siblings = collect_sibling_lockable_drives(&state.drives, &d);
 
@@ -1377,82 +1834,78 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
             let any_unlocked = siblings
                 .iter()
                 .any(|s| !classify_protection_mode(s).is_protected());
-            let (whole_lbl, whole_bg, whole_hover) = if any_unlocked {
+            let (whole_lbl, t_n, b_n, t_h, b_h) = if any_unlocked {
                 (
                     format!("TÜM DİSKİ KİLİTLE ({} BÖLÜM)", siblings.len()),
-                    theme::ACCENT_CYAN,
-                    theme::ACCENT_CYAN_HOVER,
+                    theme::GRAD_CYAN_TOP,
+                    theme::GRAD_CYAN_BOT,
+                    theme::GRAD_CYAN_HOVER_TOP,
+                    theme::GRAD_CYAN_HOVER_BOT,
                 )
             } else {
                 (
                     format!("TÜM DİSKİ AÇ ({} BÖLÜM)", siblings.len()),
-                    theme::WARN_AMBER,
-                    0xFFFBBF24,
+                    theme::GRAD_AMBER_TOP,
+                    theme::GRAD_AMBER_BOT,
+                    theme::GRAD_AMBER_HOVER_TOP,
+                    theme::GRAD_AMBER_HOVER_BOT,
                 )
             };
 
             if d.partition_style == PartitionStyle::Gpt {
-                let split_gap = scale(10, dpi);
-                let left_btn_w = ((rw - split_gap) as f32 * 0.62) as i32;
-                let right_btn_w = rw - split_gap - left_btn_w;
-                draw_button(
+                let s_gap = scale(8, dpi);
+                let l_w = ((rw - s_gap) as f32 * 0.62) as i32;
+                let r_w = rw - s_gap - l_w;
+                draw_gradient_cta(
                     &canvas,
                     &mut state.hitboxes,
                     state.hovered_action,
                     rx,
                     toggle_y,
-                    left_btn_w,
+                    l_w,
                     toggle_h,
                     &whole_lbl,
                     ActionId::ToggleWholeDiskProtect,
-                    whole_bg,
-                    whole_hover,
-                    theme::TEXT_DARK,
-                    whole_bg,
+                    t_n,
+                    b_n,
+                    t_h,
+                    b_h,
                     not_busy,
-                    scalef(13.0, dpi),
-                    scalef(9.0, dpi),
+                    scalef(12.5, dpi),
+                    scalef(8.0, dpi),
                 );
-                let (one_lbl, one_bg, one_hover) = if mode.is_protected() {
-                    (
-                        format!("Sadece {}:\\ Aç", d.letter),
-                        theme::BTN_SECONDARY,
-                        theme::BTN_SECONDARY_HOVER,
-                    )
+                let one_lbl = if mode.is_protected() {
+                    format!("Sadece {}:\\ Aç", d.letter)
                 } else {
-                    (
-                        format!("Sadece {}:\\ Kilitle", d.letter),
-                        theme::BTN_SECONDARY,
-                        theme::BTN_SECONDARY_HOVER,
-                    )
+                    format!("Sadece {}:\\ Kilitle", d.letter)
                 };
                 draw_button(
                     &canvas,
                     &mut state.hitboxes,
                     state.hovered_action,
-                    rx + left_btn_w + split_gap,
+                    rx + l_w + s_gap,
                     toggle_y,
-                    right_btn_w,
+                    r_w,
                     toggle_h,
                     &one_lbl,
                     ActionId::ToggleProtect,
-                    one_bg,
-                    one_hover,
+                    theme::BTN_SEC_BG,
+                    theme::BTN_SEC_HOVER,
                     theme::TEXT_PRIMARY,
                     theme::BORDER_ACTIVE,
                     can_toggle,
-                    scalef(12.5, dpi),
-                    scalef(9.0, dpi),
+                    scalef(11.5, dpi),
+                    scalef(8.0, dpi),
                 );
             } else {
-                let part_letters: Vec<String> =
+                let letters: Vec<String> =
                     siblings.iter().map(|s| format!("{}:\\", s.letter)).collect();
                 let mbr_lbl = if any_unlocked {
-                    format!("TÜM DİSKİ KİLİTLE (MBR: {})", part_letters.join(" + "))
+                    format!("TÜM DİSKİ KİLİTLE (MBR: {})", letters.join(" + "))
                 } else {
-                    format!("TÜM DİSKİ AÇ (MBR: {})", part_letters.join(" + "))
+                    format!("TÜM DİSKİ AÇ (MBR: {})", letters.join(" + "))
                 };
-                draw_button(
+                draw_gradient_cta(
                     &canvas,
                     &mut state.hitboxes,
                     state.hovered_action,
@@ -1462,30 +1915,34 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                     toggle_h,
                     &mbr_lbl,
                     ActionId::ToggleWholeDiskProtect,
-                    whole_bg,
-                    whole_hover,
-                    theme::TEXT_DARK,
-                    whole_bg,
+                    t_n,
+                    b_n,
+                    t_h,
+                    b_h,
                     not_busy,
-                    scalef(13.5, dpi),
-                    scalef(9.0, dpi),
+                    scalef(12.5, dpi),
+                    scalef(8.0, dpi),
                 );
             }
         } else {
-            let (tgl_lbl, tgl_bg, tgl_hover) = if mode.is_protected() {
+            let (lbl, t_n, b_n, t_h, b_h) = if mode.is_protected() {
                 (
                     "BAKIM MODUNU AÇ (KİLİDİ KALDIR)",
-                    theme::WARN_AMBER,
-                    0xFFFBBF24,
+                    theme::GRAD_AMBER_TOP,
+                    theme::GRAD_AMBER_BOT,
+                    theme::GRAD_AMBER_HOVER_TOP,
+                    theme::GRAD_AMBER_HOVER_BOT,
                 )
             } else {
                 (
                     "KORUMAYI AÇ (SALT-OKUNUR KİLİTLE)",
-                    theme::ACCENT_CYAN,
-                    theme::ACCENT_CYAN_HOVER,
+                    theme::GRAD_CYAN_TOP,
+                    theme::GRAD_CYAN_BOT,
+                    theme::GRAD_CYAN_HOVER_TOP,
+                    theme::GRAD_CYAN_HOVER_BOT,
                 )
             };
-            draw_button(
+            draw_gradient_cta(
                 &canvas,
                 &mut state.hitboxes,
                 state.hovered_action,
@@ -1493,82 +1950,70 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 toggle_y,
                 rw,
                 toggle_h,
-                tgl_lbl,
+                lbl,
                 ActionId::ToggleProtect,
-                tgl_bg,
-                tgl_hover,
-                theme::TEXT_DARK,
-                tgl_bg,
+                t_n,
+                b_n,
+                t_h,
+                b_h,
                 can_toggle,
-                scalef(14.0, dpi),
-                scalef(9.0, dpi),
+                scalef(13.0, dpi),
+                scalef(8.0, dpi),
             );
         }
 
-        // NTFS ACL checkbox toggle row
-        let chk_y = toggle_y + toggle_h + scale(12, dpi);
-        let chk_box = scale(18, dpi);
-        canvas.fill_round_rect(
+        // Toggle Switch Row
+        let sw_y = toggle_y + toggle_h + scale(11, dpi);
+        let sw_w = scale(34, dpi);
+        let sw_h = scale(18, dpi);
+        canvas.draw_toggle_switch(
             rx as f32,
-            chk_y as f32,
-            chk_box as f32,
-            chk_box as f32,
-            scalef(4.0, dpi),
-            if state.settings.enable_ntfs_acl_on_protect {
-                theme::ACCENT_CYAN
-            } else {
-                theme::BTN_SECONDARY
-            },
+            sw_y as f32,
+            sw_w as f32,
+            sw_h as f32,
+            state.settings.enable_ntfs_acl_on_protect,
+            not_busy,
         );
-        canvas.draw_round_rect(
-            rx as f32,
-            chk_y as f32,
-            chk_box as f32,
-            chk_box as f32,
-            scalef(4.0, dpi),
-            theme::BORDER_ACTIVE,
-            1.0,
-        );
-        if state.settings.enable_ntfs_acl_on_protect {
-            canvas.draw_text(
-                "✓",
-                rx as f32,
-                chk_y as f32,
-                chk_box as f32,
-                chk_box as f32,
-                scalef(12.0, dpi),
-                true,
-                theme::TEXT_DARK,
-                true,
-                true,
-            );
-        }
-        canvas.draw_text(
-            "NTFS disklerde ek kök izin kilidi (ACL) uygula",
-            (rx + chk_box + scale(8, dpi)) as f32,
-            chk_y as f32,
-            (rw - chk_box - scale(8, dpi)) as f32,
-            chk_box as f32,
-            scalef(12.0, dpi),
+        canvas.draw_text_ellipsis(
+            "NTFS ek izin kilidi (ACL)",
+            (rx + sw_w + scale(8, dpi)) as f32,
+            sw_y as f32,
+            scale(210, dpi) as f32,
+            sw_h as f32,
+            scalef(11.0, dpi),
             false,
             theme::TEXT_SECONDARY,
             false,
             true,
         );
+        if d.running_from_this_drive {
+            canvas.draw_text_ellipsis(
+                "• USB içinden çalışıyor",
+                (rx + rw - scale(140, dpi)) as f32,
+                sw_y as f32,
+                scale(140, dpi) as f32,
+                sw_h as f32,
+                scalef(10.5, dpi),
+                false,
+                theme::ACCENT_CYAN,
+                false,
+                true,
+            );
+        }
         state.hitboxes.push(HitBox {
             x: rx,
-            y: chk_y,
-            w: rw,
-            h: chk_box + scale(4, dpi),
+            y: sw_y - 2,
+            w: scale(250, dpi),
+            h: sw_h + 4,
             action: ActionId::ToggleNtfsAcl,
             enabled: not_busy,
         });
 
-        // Secondary action grid (2 rows)
-        let grid_y1 = chk_y + scale(32, dpi);
-        let row_h = scale(36, dpi);
-        let col_gap = scale(10, dpi);
-        let col_w2 = (rw - col_gap) / 2;
+        // Compact 2-Row Tool Grid
+        let row_h = scale(32, dpi);
+        let gap = scale(8, dpi);
+        let grid_y1 = sw_y + sw_h + scale(12, dpi);
+        let col_w2 = (rw - gap) / 2;
 
         draw_button(
             &canvas,
@@ -1584,35 +2029,35 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 "BLAKE3 İmza Al"
             },
             ActionId::SnapshotManifest,
-            theme::BTN_SECONDARY,
-            theme::BTN_SECONDARY_HOVER,
+            theme::BTN_SEC_BG,
+            theme::BTN_SEC_HOVER,
             theme::TEXT_PRIMARY,
-            theme::BORDER_SUBTLE,
+            theme::BORDER_CARD,
             not_busy,
-            scalef(12.5, dpi),
-            scalef(8.0, dpi),
+            scalef(11.5, dpi),
+            scalef(6.0, dpi),
         );
         draw_button(
             &canvas,
             &mut state.hitboxes,
             state.hovered_action,
-            rx + col_w2 + col_gap,
+            rx + col_w2 + gap,
             grid_y1,
-            col_w2,
+            rw - col_w2 - gap,
             row_h,
             "Bütünlüğü Doğrula",
             ActionId::VerifyManifest,
-            theme::BTN_SECONDARY,
-            theme::BTN_SECONDARY_HOVER,
+            theme::BTN_SEC_BG,
+            theme::BTN_SEC_HOVER,
             theme::TEXT_PRIMARY,
-            theme::BORDER_SUBTLE,
+            theme::BORDER_CARD,
             not_busy && d.has_manifest,
-            scalef(12.5, dpi),
-            scalef(8.0, dpi),
+            scalef(11.5, dpi),
+            scalef(6.0, dpi),
         );
 
-        let grid_y2 = grid_y1 + row_h + scale(10, dpi);
-        let col_w3 = (rw - col_gap * 2) / 3;
+        let grid_y2 = grid_y1 + row_h + gap;
+        let col_w3 = (rw - gap * 2) / 3;
         draw_button(
             &canvas,
             &mut state.hitboxes,
@@ -1623,82 +2068,66 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
             row_h,
             "Tehdit Tara",
             ActionId::ScanThreats,
-            theme::BTN_SECONDARY,
-            theme::BTN_SECONDARY_HOVER,
+            theme::BTN_SEC_BG,
+            theme::BTN_SEC_HOVER,
             theme::TEXT_PRIMARY,
-            theme::BORDER_SUBTLE,
+            theme::BORDER_CARD,
             not_busy,
-            scalef(12.0, dpi),
-            scalef(8.0, dpi),
+            scalef(11.5, dpi),
+            scalef(6.0, dpi),
         );
         draw_button(
             &canvas,
             &mut state.hitboxes,
             state.hovered_action,
-            rx + col_w3 + col_gap,
+            rx + col_w3 + gap,
             grid_y2,
             col_w3,
             row_h,
-            "Tehdit Temizle",
+            "Temizle",
             ActionId::CleanThreats,
-            theme::BTN_SECONDARY,
-            theme::BTN_SECONDARY_HOVER,
+            theme::BTN_SEC_BG,
+            theme::BTN_SEC_HOVER,
             theme::TEXT_PRIMARY,
-            theme::BORDER_SUBTLE,
+            theme::BORDER_CARD,
             not_busy && !d.volume_is_read_only,
-            scalef(12.0, dpi),
-            scalef(8.0, dpi),
+            scalef(11.5, dpi),
+            scalef(6.0, dpi),
         );
         draw_button(
             &canvas,
             &mut state.hitboxes,
             state.hovered_action,
-            rx + (col_w3 + col_gap) * 2,
+            rx + (col_w3 + gap) * 2,
             grid_y2,
-            rw - (col_w3 + col_gap) * 2,
+            rw - (col_w3 + gap) * 2,
             row_h,
             if d.has_autorun_vaccine {
-                "Autorun Aşısı Aktif"
+                "Autorun Aşısı ✓"
             } else {
-                "Autorun Aşısı Kur"
+                "Autorun Aşısı"
             },
             ActionId::ApplyVaccine,
-            theme::BTN_SECONDARY,
-            theme::BTN_SECONDARY_HOVER,
+            theme::BTN_SEC_BG,
+            theme::BTN_SEC_HOVER,
             if d.has_autorun_vaccine {
                 theme::SUCCESS_GREEN
             } else {
                 theme::TEXT_PRIMARY
             },
-            theme::BORDER_SUBTLE,
+            theme::BORDER_CARD,
             not_busy && !d.volume_is_read_only,
-            scalef(12.0, dpi),
-            scalef(8.0, dpi),
+            scalef(11.5, dpi),
+            scalef(6.0, dpi),
         );
-
-        if d.running_from_this_drive {
-            let note_y = grid_y2 + row_h + scale(12, dpi);
-            canvas.draw_text(
-                "Not: Program şu anda seçili USB içinden çalışıyor (/SWAPRUN:REMOVABLE aktif).",
-                rx as f32,
-                note_y as f32,
-                rw as f32,
-                scale(20, dpi) as f32,
-                scalef(11.0, dpi),
-                false,
-                theme::ACCENT_CYAN,
-                false,
-                true,
-            );
-        }
     } else {
         canvas.draw_text(
-            "Sol listeden bir USB bellek veya harici HDD seçin.\n\nGüvenlik nedeniyle Windows sistem diski (C:\\) ve dahili sabit diskler listede gizlenir ve kilitlenemez.",
+            "Sol listeden bir USB bellek veya harici HDD seçin.\n\nC:\\ sistem diski güvenlik nedeniyle listeden gizlenir.",
             rx as f32,
-            (content_top + scale(60, dpi)) as f32,
+            (content_top + scale(54, dpi)) as f32,
             rw as f32,
-            scale(140, dpi) as f32,
-            scalef(13.0, dpi),
+            scale(120, dpi) as f32,
+            scalef(12.0, dpi),
             false,
             theme::TEXT_MUTED,
             true,
@@ -1706,50 +2135,75 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         );
     }
 
-    // Bottom Activity Log Panel
-    let log_y = h - log_h;
-    canvas.fill_rect(0.0, log_y as f32, w as f32, log_h as f32, theme::BG_LOG_PANEL);
-    canvas.fill_rect(0.0, log_y as f32, w as f32, 1.0, theme::BORDER_SUBTLE);
+    // Compact Bottom Status Strip (54px)
+    let footer_y = h - footer_h;
+    canvas.fill_rect(0.0, footer_y as f32, w as f32, footer_h as f32, theme::BG_FOOTER);
+    canvas.fill_rect(0.0, footer_y as f32, w as f32, 1.0, theme::BORDER_SUBTLE);
 
-    let log_title = if state.busy {
-        format!("İŞLEM SÜRÜYOR: {}", state.busy_label)
-    } else {
-        "İŞLEM GÜNLÜĞÜ".to_string()
-    };
-    canvas.draw_text(
-        &log_title,
-        pad as f32,
-        (log_y + scale(6, dpi)) as f32,
-        (w - pad * 2) as f32,
-        scale(18, dpi) as f32,
-        scalef(11.0, dpi),
-        true,
-        if state.busy {
-            theme::ACCENT_CYAN
-        } else {
-            theme::TEXT_MUTED
-        },
-        false,
-        true,
-    );
-
-    let mut line_y = log_y + scale(26, dpi);
-    let line_h = scale(17, dpi);
-    let visible_lines = state.logs.iter().rev().take(4).collect::<Vec<_>>();
-    for line in visible_lines.into_iter().rev() {
-        canvas.draw_text(
-            &format!("• {line}"),
+    if state.busy {
+        canvas.fill_rect_gradient(
+            0.0,
+            footer_y as f32,
+            (w as f32) * 0.45,
+            scale(3, dpi) as f32,
+            theme::GRAD_CYAN_HOVER_TOP,
+            theme::GRAD_CYAN_BOT,
+        );
+        canvas.draw_text_ellipsis(
+            &state.busy_label,
             pad as f32,
-            line_y as f32,
+            (footer_y + scale(6, dpi)) as f32,
             (w - pad * 2) as f32,
+            scale(20, dpi) as f32,
+            scalef(11.0, dpi),
+            true,
+            theme::ACCENT_CYAN,
+            false,
+            true,
+        );
+    }
+
+    let start_y = if state.busy {
+        footer_y + scale(27, dpi)
+    } else {
+        footer_y + scale(8, dpi)
+    };
+    let max_lines = if state.busy { 1 } else { 2 };
+    let line_h = scale(18, dpi);
+    let recent: Vec<&LogEntry> = state.logs.iter().rev().take(max_lines).collect();
+    for (i, entry) in recent.into_iter().rev().enumerate() {
+        let ly = start_y + (i as i32) * line_h;
+        let dot_col = match entry.tone {
+            LogTone::Info => theme::ACCENT_CYAN,
+            LogTone::Success => theme::SUCCESS_GREEN,
+            LogTone::Warn => theme::WARN_AMBER,
+            LogTone::Error => theme::DANGER_RED,
+        };
+        let dot_sz = scale(6, dpi);
+        canvas.fill_ellipse(
+            pad as f32,
+            (ly + (line_h - dot_sz) / 2) as f32,
+            dot_sz as f32,
+            dot_sz as f32,
+            dot_col,
+        );
+        canvas.draw_text_ellipsis(
+            &entry.text,
+            (pad + dot_sz + scale(8, dpi)) as f32,
+            ly as f32,
+            (w - pad * 2 - dot_sz - scale(8, dpi)) as f32,
             line_h as f32,
-            scalef(11.5, dpi),
+            scalef(11.0, dpi),
             false,
             theme::TEXT_SECONDARY,
             false,
             true,
         );
-        line_y += line_h;
+    }
+
+    // Mandatory Update Overlay (renders on top and disables underlying controls)
+    if state.mandatory_update.is_some() {
+        render_mandatory_update_overlay(state, &canvas, w, h);
     }
 }
 
@@ -1768,6 +2222,7 @@ unsafe extern "system" fn main_wnd_proc(
         state.dpi = query_dpi_compat(hwnd);
         enable_dark_titlebar_compat(hwnd);
         trigger_refresh(state);
+        trigger_update_check(state, true);
         return 0;
     }
 
@@ -1778,6 +2233,12 @@ unsafe extern "system" fn main_wnd_proc(
     let state = &mut *state_ptr;
 
     match msg {
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = scale(700, state.dpi);
+            mmi.ptMinTrackSize.y = scale(460, state.dpi);
+            0
+        }
         WM_SIZE => {
             state.client_w = (lparam & 0xFFFF) as i16 as i32;
             state.client_h = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -1820,6 +2281,19 @@ unsafe extern "system" fn main_wnd_proc(
             EndPaint(hwnd, &ps);
             0
         }
+        WM_MOUSEWHEEL => {
+            if state.mandatory_update.is_none() && state.drives.len() > 4 {
+                let delta = ((wparam >> 16) & 0xFFFF) as i16;
+                if delta < 0 && state.scroll_offset + 1 < state.drives.len() {
+                    state.scroll_offset += 1;
+                    InvalidateRect(hwnd, null(), 0);
+                } else if delta > 0 && state.scroll_offset > 0 {
+                    state.scroll_offset -= 1;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
         WM_MOUSEMOVE => {
             if !state.tracking_mouse {
                 let mut tme = TRACKMOUSEEVENT {
@@ -1835,13 +2309,12 @@ unsafe extern "system" fn main_wnd_proc(
                 x: (lparam & 0xFFFF) as i16 as i32,
                 y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
             };
-            let mut new_hover = None;
-            for hb in &state.hitboxes {
-                if hb.enabled && hb.contains(pt.x, pt.y) {
-                    new_hover = Some(hb.action);
-                    break;
-                }
-            }
+            let new_hover = state
+                .hitboxes
+                .iter()
+                .rev()
+                .find(|hb| hb.enabled && hb.contains(pt.x, pt.y))
+                .map(|hb| hb.action);
             if new_hover != state.hovered_action {
                 state.hovered_action = new_hover;
                 InvalidateRect(hwnd, null(), 0);
@@ -1868,6 +2341,7 @@ unsafe extern "system" fn main_wnd_proc(
             let clicked = state
                 .hitboxes
                 .iter()
+                .rev()
                 .find(|hb| hb.enabled && hb.contains(px, py))
                 .map(|hb| hb.action);
             if let Some(action) = clicked {
@@ -1948,18 +2422,27 @@ pub fn run_gui() -> Result<(), String> {
 
     let settings = load_settings();
     let mut initial_logs = VecDeque::new();
-    initial_logs.push_back(format!(
-        "{APP_NAME} v{APP_VERSION} başlatıldı. Sistem diski koruma dışı tutuldu."
-    ));
+    initial_logs.push_back(LogEntry {
+        tone: LogTone::Info,
+        text: format!("{APP_NAME} v{APP_VERSION} başlatıldı (sistem diski korumalı)."),
+    });
+
+    let win_w = 760;
+    let win_h = 500;
+    let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(win_w);
+    let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(win_h);
+    let pos_x = (scr_w - win_w) / 2;
+    let pos_y = (scr_h - win_h) / 2;
 
     let mut state = Box::new(AppState {
         hwnd: 0,
         dpi: 96,
-        client_w: 1000,
-        client_h: 690,
+        client_w: win_w,
+        client_h: win_h,
         settings,
         drives: Vec::new(),
         selected_idx: 0,
+        scroll_offset: 0,
         busy: false,
         busy_label: String::new(),
         last_scan: None,
@@ -1968,6 +2451,7 @@ pub fn run_gui() -> Result<(), String> {
         hovered_action: None,
         tracking_mouse: false,
         big_icon,
+        mandatory_update: None,
     });
 
     let title_w = to_wide_null(APP_NAME);
@@ -1978,10 +2462,10 @@ pub fn run_gui() -> Result<(), String> {
             cls_name.as_ptr(),
             title_w.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            120,
-            60,
-            1000,
-            690,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
             0,
             0,
             hinstance,
