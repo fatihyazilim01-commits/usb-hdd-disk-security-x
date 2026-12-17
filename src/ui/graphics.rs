@@ -1,4 +1,4 @@
-use crate::ui::theme;
+use crate::ui::theme::{self, lerp_argb, with_alpha};
 use std::ptr::null_mut;
 use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::Graphics::GdiPlus::{
@@ -33,6 +33,13 @@ pub enum OrbVisualState {
     Empty,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontRole {
+    Display,
+    Body,
+    Mono,
+}
+
 pub struct GdiplusGuard {
     token: usize,
 }
@@ -64,9 +71,24 @@ impl Drop for GdiplusGuard {
     }
 }
 
+unsafe fn load_first_font_family(candidates: &[&str]) -> *mut GpFontFamily {
+    for &name in candidates {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut family: *mut GpFontFamily = null_mut();
+        if GdipCreateFontFamilyFromName(wide.as_ptr(), null_mut(), &mut family) == 0
+            && !family.is_null()
+        {
+            return family;
+        }
+    }
+    null_mut()
+}
+
 pub struct GpCanvas {
     graphics: *mut GpGraphics,
-    family: *mut GpFontFamily,
+    family_display: *mut GpFontFamily,
+    family_body: *mut GpFontFamily,
+    family_mono: *mut GpFontFamily,
 }
 
 impl GpCanvas {
@@ -78,15 +100,56 @@ impl GpCanvas {
         GdipSetSmoothingMode(graphics, SMOOTHING_MODE_HIGH_QUALITY);
         GdipSetTextRenderingHint(graphics, TEXT_RENDERING_CLEAR_TYPE);
 
-        let family_name: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
-        let mut family: *mut GpFontFamily = null_mut();
-        if GdipCreateFontFamilyFromName(family_name.as_ptr(), null_mut(), &mut family) != 0
-            || family.is_null()
-        {
-            let fallback: Vec<u16> = "Tahoma".encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = GdipCreateFontFamilyFromName(fallback.as_ptr(), null_mut(), &mut family);
+        let family_display = load_first_font_family(&[
+            "Segoe UI Variable Display",
+            "Segoe UI Semibold",
+            "Segoe UI",
+            "Tahoma",
+        ]);
+        let family_body = load_first_font_family(&[
+            "Segoe UI Variable Text",
+            "Segoe UI",
+            "Tahoma",
+        ]);
+        let family_mono = load_first_font_family(&[
+            "Cascadia Mono",
+            "Consolas",
+            "Courier New",
+        ]);
+        Some(Self {
+            graphics,
+            family_display,
+            family_body,
+            family_mono,
+        })
+    }
+
+    fn font_family_for(&self, role: FontRole, bold: bool) -> *mut GpFontFamily {
+        match role {
+            FontRole::Display => {
+                if !self.family_display.is_null() {
+                    self.family_display
+                } else {
+                    self.family_body
+                }
+            }
+            FontRole::Body => {
+                if bold && !self.family_display.is_null() {
+                    self.family_display
+                } else if !self.family_body.is_null() {
+                    self.family_body
+                } else {
+                    self.family_display
+                }
+            }
+            FontRole::Mono => {
+                if !self.family_mono.is_null() {
+                    self.family_mono
+                } else {
+                    self.family_body
+                }
+            }
         }
-        Some(Self { graphics, family })
     }
 
     pub fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, argb: u32) {
@@ -262,7 +325,7 @@ impl GpCanvas {
         }
     }
 
-    fn draw_ellipse(&self, x: f32, y: f32, w: f32, h: f32, argb: u32, stroke: f32) {
+    pub fn draw_ellipse(&self, x: f32, y: f32, w: f32, h: f32, argb: u32, stroke: f32) {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -308,31 +371,34 @@ impl GpCanvas {
         }
     }
 
-    pub fn draw_toggle_switch(&self, x: f32, y: f32, w: f32, h: f32, checked: bool, enabled: bool) {
+    pub fn draw_toggle_switch_anim(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        progress_01: f32,
+        enabled: bool,
+    ) {
+        let t = progress_01.clamp(0.0, 1.0);
         let track_col = if !enabled {
             theme::BTN_DISABLED
-        } else if checked {
-            theme::CTA_SKY
         } else {
-            theme::BORDER_CARD
+            lerp_argb(theme::BORDER_CARD, theme::CTA_SKY, t)
+        };
+        let border_col = if !enabled {
+            theme::BORDER_SUBTLE
+        } else {
+            lerp_argb(theme::BORDER_SUBTLE, theme::BORDER_ACTIVE, t)
         };
         self.fill_round_rect(x, y, w, h, h * 0.5, track_col);
-        self.draw_round_rect(
-            x,
-            y,
-            w,
-            h,
-            h * 0.5,
-            if checked && enabled {
-                theme::BORDER_ACTIVE
-            } else {
-                theme::BORDER_SUBTLE
-            },
-            1.0,
-        );
+        self.draw_round_rect(x, y, w, h, h * 0.5, border_col, 1.0);
+
         let pad = (h * 0.16).max(2.0);
         let knob_d = h - pad * 2.0;
-        let knob_x = if checked { x + w - pad - knob_d } else { x + pad };
+        let x_off = x + pad;
+        let x_on = x + w - pad - knob_d;
+        let knob_x = x_off + (x_on - x_off) * t;
         let knob_col = if enabled {
             theme::TEXT_PRIMARY
         } else {
@@ -341,52 +407,66 @@ impl GpCanvas {
         self.fill_ellipse(knob_x, y + pad, knob_d, knob_d, knob_col);
     }
 
-    /// Draws the signature centered metallic circular Orb + layered inner Shield emblem.
-    pub fn draw_hero_orb(&self, cx: f32, cy: f32, radius: f32, state: OrbVisualState) {
-        let (glow_col, rim_col, shield_top, shield_bot, shield_rim, inner_col) = match state {
+    /// Draws the corporate pulsing geometric **X** Hero Orb.
+    pub fn draw_hero_x_orb(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        state: OrbVisualState,
+        pulse_01: f32,
+        busy_spin_deg: Option<f32>,
+    ) {
+        let p = pulse_01.clamp(0.0, 1.0);
+        let (accent_bright, accent_dim, x_fill_dark, x_fill_bright) = match state {
             OrbVisualState::Protected => (
-                0x2234_D399,
-                0xFF22_9970,
-                0xFF1A_5342,
-                0xFF0E_3026,
                 0xFF34_D399,
-                0xFF6E_E7B7,
+                0xFF0E_664A,
+                0xFF0D_3B2E,
+                0xFF1A_6E54,
+            ),
+            OrbVisualState::Unprotected => (
+                0xFFF8_7171,
+                0xFF7F_1D1D,
+                0xFF3D_151A,
+                0xFF73_2229,
             ),
             OrbVisualState::Pending => (
-                0x22FB_BF24,
-                0xFFD9_7706,
-                0xFF53_3B16,
-                0xFF2E_200B,
                 0xFFFB_BF24,
-                0xFFFDE_68A,
+                0xFF78_350F,
+                0xFF3D_2A0C,
+                0xFF73_4C14,
             ),
-            OrbVisualState::Unprotected | OrbVisualState::Empty => (
-                0x1494_A3B8,
-                theme::ORB_RIM,
-                0xFF47_5265,
-                0xFF2B_3342,
+            OrbVisualState::Empty => (
                 0xFF64_748B,
-                0xFF16_1D2A,
+                0xFF33_4155,
+                0xFF1E_2636,
+                0xFF2E_3B52,
             ),
         };
 
-        // Soft outer halo rings
+        // Breathing concentric outer aura rings
+        let outer_alpha = (10.0 + 26.0 * p) as u8;
+        let inner_alpha = (18.0 + 46.0 * p) as u8;
+        let outer_scale = 1.15 + 0.08 * p;
+        let inner_scale = 1.05 + 0.04 * p;
+
         self.fill_ellipse(
-            cx - radius * 1.18,
-            cy - radius * 1.18,
-            radius * 2.36,
-            radius * 2.36,
-            glow_col & 0x0FFF_FFFF | 0x0D00_0000,
+            cx - radius * outer_scale,
+            cy - radius * outer_scale,
+            radius * 2.0 * outer_scale,
+            radius * 2.0 * outer_scale,
+            with_alpha(accent_bright, outer_alpha),
         );
         self.fill_ellipse(
-            cx - radius * 1.07,
-            cy - radius * 1.07,
-            radius * 2.14,
-            radius * 2.14,
-            glow_col,
+            cx - radius * inner_scale,
+            cy - radius * inner_scale,
+            radius * 2.0 * inner_scale,
+            radius * 2.0 * inner_scale,
+            with_alpha(accent_bright, inner_alpha),
         );
 
-        // Main spherical orb gradient
+        // Metallic circular chamber
         self.fill_ellipse_gradient(
             cx - radius,
             cy - radius,
@@ -395,125 +475,185 @@ impl GpCanvas {
             theme::ORB_TOP,
             theme::ORB_BOT,
         );
+        let rim_col = lerp_argb(accent_dim, accent_bright, 0.25 + 0.75 * p);
         self.draw_ellipse(
             cx - radius,
             cy - radius,
             radius * 2.0,
             radius * 2.0,
             rim_col,
-            1.4,
+            1.6,
         );
 
-        // Layered shield silhouette inside the orb
-        let sw = radius * 0.88;
-        let sh = radius * 1.02;
-        let sx = cx - sw * 0.5;
-        let sy = cy - sh * 0.52;
+        // Subtle inner tech ring
+        self.draw_ellipse(
+            cx - radius * 0.84,
+            cy - radius * 0.84,
+            radius * 1.68,
+            radius * 1.68,
+            with_alpha(accent_bright, (22.0 + 38.0 * p) as u8),
+            1.0,
+        );
+
+        // Rotating progress arc when a disk/scan worker is busy
+        if let Some(deg) = busy_spin_deg {
+            self.draw_arc_round(
+                cx - radius * 1.02,
+                cy - radius * 1.02,
+                radius * 2.04,
+                radius * 2.04,
+                deg,
+                95.0,
+                theme::ACCENT_CYAN,
+                2.4,
+            );
+        }
+
+        // Architectural beveled X emblem in the center of the orb
+        let r_x = radius * 0.48;
+        let arm = radius * 0.145;
+        let fill_top = lerp_argb(x_fill_dark, x_fill_bright, 0.25 + 0.75 * p);
+        let fill_bot = lerp_argb(0xFF0E_1420, x_fill_dark, 0.35 + 0.65 * p);
+        let stroke_col = lerp_argb(accent_dim, accent_bright, 0.30 + 0.70 * p);
 
         unsafe {
-            let path = create_classic_shield_path(sx, sy, sw, sh);
-            if !path.is_null() {
-                let rect = RectF {
-                    X: sx,
-                    Y: sy,
-                    Width: sw,
-                    Height: sh,
-                };
-                let mut brush: *mut GpLineGradient = null_mut();
-                if GdipCreateLineBrushFromRect(
-                    &rect,
-                    shield_top,
-                    shield_bot,
-                    LinearGradientModeVertical,
-                    WrapModeTileFlipXY,
-                    &mut brush,
-                ) == 0
-                    && !brush.is_null()
-                {
-                    GdipFillPath(self.graphics, brush as *mut GpBrush, path);
-                    GdipDeleteBrush(brush as *mut GpBrush);
+            // Diagonal 1: top-left -> bottom-right
+            let d1 = create_beveled_bar_path(
+                cx - r_x,
+                cy - r_x,
+                cx + r_x,
+                cy + r_x,
+                arm,
+            );
+            // Diagonal 2: bottom-left -> top-right
+            let d2 = create_beveled_bar_path(
+                cx - r_x,
+                cy + r_x,
+                cx + r_x,
+                cy - r_x,
+                arm,
+            );
+
+            for bar in [d1, d2] {
+                if !bar.is_null() {
+                    let rect = RectF {
+                        X: cx - r_x - arm,
+                        Y: cy - r_x - arm,
+                        Width: (r_x + arm) * 2.0,
+                        Height: (r_x + arm) * 2.0,
+                    };
+                    let mut brush: *mut GpLineGradient = null_mut();
+                    if GdipCreateLineBrushFromRect(
+                        &rect,
+                        fill_top,
+                        fill_bot,
+                        LinearGradientModeVertical,
+                        WrapModeTileFlipXY,
+                        &mut brush,
+                    ) == 0
+                        && !brush.is_null()
+                    {
+                        GdipFillPath(self.graphics, brush as *mut GpBrush, bar);
+                        GdipDeleteBrush(brush as *mut GpBrush);
+                    }
+                    let pen = create_round_pen(stroke_col, 1.6);
+                    if !pen.is_null() {
+                        GdipDrawPath(self.graphics, pen, bar);
+                        GdipDeletePen(pen);
+                    }
+                    GdipDeletePath(bar);
                 }
-                let pen = create_round_pen(shield_rim, 1.5);
-                if !pen.is_null() {
-                    GdipDrawPath(self.graphics, pen, path);
-                    GdipDeletePen(pen);
-                }
-                GdipDeletePath(path);
             }
         }
 
-        // Inner crisp emblem inside the shield (check / padlock / slash-bar)
+        // Crisp inner pulsing X highlight strokes
+        let core_col = with_alpha(accent_bright, (130.0 + 125.0 * p) as u8);
+        let core_r = r_x * 0.78;
+        self.draw_line_round(
+            cx - core_r,
+            cy - core_r,
+            cx + core_r,
+            cy + core_r,
+            core_col,
+            1.7,
+        );
+        self.draw_line_round(
+            cx - core_r,
+            cy + core_r,
+            cx + core_r,
+            cy - core_r,
+            core_col,
+            1.7,
+        );
+
+        // Center corporate lock/status node inside the X intersection
+        let badge_r = radius * 0.19;
+        self.fill_ellipse(
+            cx - badge_r,
+            cy - badge_r,
+            badge_r * 2.0,
+            badge_r * 2.0,
+            0xFF0C_121E,
+        );
+        self.draw_ellipse(
+            cx - badge_r,
+            cy - badge_r,
+            badge_r * 2.0,
+            badge_r * 2.0,
+            stroke_col,
+            1.4,
+        );
         match state {
             OrbVisualState::Protected => {
-                // Crisp checkmark inside shield
-                let stroke = (radius * 0.075).max(2.4);
-                self.draw_line_round(
-                    cx - radius * 0.16,
-                    cy + radius * 0.01,
-                    cx - radius * 0.03,
-                    cy + radius * 0.14,
-                    inner_col,
-                    stroke,
+                // Closed precision padlock shackle + body
+                let bw = badge_r * 0.92;
+                let bh = badge_r * 0.68;
+                self.fill_round_rect(cx - bw * 0.5, cy - bh * 0.15, bw, bh, 1.8, accent_bright);
+                self.draw_arc_round(
+                    cx - bw * 0.34,
+                    cy - bh * 0.78,
+                    bw * 0.68,
+                    bh * 0.85,
+                    180.0,
+                    180.0,
+                    accent_bright,
+                    1.6,
                 );
-                self.draw_line_round(
-                    cx - radius * 0.03,
-                    cy + radius * 0.14,
-                    cx + radius * 0.19,
-                    cy - radius * 0.12,
-                    inner_col,
-                    stroke,
+            }
+            OrbVisualState::Unprotected => {
+                // Open padlock / unlocked warning bar
+                let bw = badge_r * 0.92;
+                let bh = badge_r * 0.64;
+                self.draw_round_rect(
+                    cx - bw * 0.5,
+                    cy - bh * 0.15,
+                    bw,
+                    bh,
+                    1.8,
+                    accent_bright,
+                    1.4,
+                );
+                self.draw_arc_round(
+                    cx - bw * 0.22,
+                    cy - bh * 0.88,
+                    bw * 0.64,
+                    bh * 0.78,
+                    180.0,
+                    155.0,
+                    accent_bright,
+                    1.5,
                 );
             }
             OrbVisualState::Pending => {
-                let stroke = (radius * 0.07).max(2.2);
-                self.draw_line_round(cx, cy - radius * 0.14, cx, cy + radius * 0.02, inner_col, stroke);
-                self.draw_line_round(
-                    cx,
-                    cy + radius * 0.02,
-                    cx + radius * 0.14,
-                    cy + radius * 0.10,
-                    inner_col,
-                    stroke,
-                );
+                self.draw_line_round(cx - badge_r * 0.42, cy, cx + badge_r * 0.42, cy, accent_bright, 2.0);
             }
-            OrbVisualState::Unprotected | OrbVisualState::Empty => {
-                // Minimalist matte lock/eye-shut arc motif echoing the reference shield
-                let arc_w = radius * 0.44;
-                let arc_h = radius * 0.28;
-                self.draw_arc_round(
-                    cx - arc_w * 0.5,
-                    cy - arc_h * 0.45,
-                    arc_w,
-                    arc_h,
-                    15.0,
-                    150.0,
-                    inner_col,
-                    (radius * 0.065).max(2.0),
-                );
-                let tick = radius * 0.07;
-                self.draw_line_round(
-                    cx,
-                    cy + arc_h * 0.50,
-                    cx,
-                    cy + arc_h * 0.50 + tick,
-                    inner_col,
-                    2.0,
-                );
-                self.draw_line_round(
-                    cx - radius * 0.14,
-                    cy + arc_h * 0.40,
-                    cx - radius * 0.18,
-                    cy + arc_h * 0.40 + tick,
-                    inner_col,
-                    2.0,
-                );
-                self.draw_line_round(
-                    cx + radius * 0.14,
-                    cy + arc_h * 0.40,
-                    cx + radius * 0.18,
-                    cy + arc_h * 0.40 + tick,
-                    inner_col,
-                    2.0,
+            OrbVisualState::Empty => {
+                self.fill_ellipse(
+                    cx - badge_r * 0.32,
+                    cy - badge_r * 0.32,
+                    badge_r * 0.64,
+                    badge_r * 0.64,
+                    accent_bright,
                 );
             }
         }
@@ -526,31 +666,20 @@ impl GpCanvas {
 
     pub fn draw_refresh_icon(&self, cx: f32, cy: f32, r: f32, argb: u32) {
         self.draw_arc_round(cx - r, cy - r, r * 2.0, r * 2.0, 20.0, 290.0, argb, 1.5);
-        // Tiny arrow head on top-right
         self.draw_line_round(cx + r * 0.45, cy - r * 0.9, cx + r * 0.95, cy - r * 0.45, argb, 1.5);
         self.draw_line_round(cx + r * 0.95, cy - r * 0.45, cx + r * 0.40, cy - r * 0.30, argb, 1.5);
     }
 
-    pub fn draw_download_icon(&self, cx: f32, cy: f32, size: f32, argb: u32) {
-        let half = size * 0.42;
-        self.draw_line_round(cx, cy - half, cx, cy + half * 0.45, argb, 1.6);
+    pub fn draw_scan_icon(&self, cx: f32, cy: f32, r: f32, argb: u32) {
+        self.draw_ellipse(cx - r * 0.85, cy - r * 0.85, r * 1.45, r * 1.45, argb, 1.4);
         self.draw_line_round(
-            cx - half * 0.55,
-            cy - half * 0.05,
-            cx,
-            cy + half * 0.50,
+            cx + r * 0.35,
+            cy + r * 0.35,
+            cx + r * 0.95,
+            cy + r * 0.95,
             argb,
             1.6,
         );
-        self.draw_line_round(
-            cx + half * 0.55,
-            cy - half * 0.05,
-            cx,
-            cy + half * 0.50,
-            argb,
-            1.6,
-        );
-        self.draw_line_round(cx - half, cy + half * 0.85, cx + half, cy + half * 0.85, argb, 1.6);
     }
 
     pub fn draw_nav_shield(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
@@ -567,37 +696,38 @@ impl GpCanvas {
                 GdipDeletePath(path);
             }
         }
-        self.draw_arc_round(
-            cx - sz * 0.20,
-            cy - sz * 0.10,
-            sz * 0.40,
-            sz * 0.22,
-            15.0,
-            150.0,
-            argb,
-            1.4,
-        );
+        // Subtle architectural X inside nav shield icon
+        let xr = sz * 0.16;
+        self.draw_line_round(cx - xr, cy - xr, cx + xr, cy + xr, argb, 1.4);
+        self.draw_line_round(cx - xr, cy + xr, cx + xr, cy - xr, argb, 1.4);
     }
 
     pub fn draw_nav_disks(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
-        let w = sz * 0.88;
-        let h = sz * 0.34;
+        let w = sz * 0.90;
+        let h = sz * 0.33;
         let x = cx - w * 0.5;
         let y1 = cy - sz * 0.40;
-        let y2 = cy + sz * 0.06;
-        self.draw_round_rect(x, y1, w, h, 3.0, argb, 1.5);
-        self.draw_round_rect(x, y2, w, h, 3.0, argb, 1.5);
+        let y2 = cy + sz * 0.07;
+        self.draw_round_rect(x, y1, w, h, 2.5, argb, 1.5);
+        self.draw_round_rect(x, y2, w, h, 2.5, argb, 1.5);
+        self.draw_line_round(x + 4.0, y1 + h * 0.5, x + w * 0.42, y1 + h * 0.5, argb, 1.4);
+        self.draw_line_round(x + 4.0, y2 + h * 0.5, x + w * 0.42, y2 + h * 0.5, argb, 1.4);
         self.fill_ellipse(x + w - 6.0, y1 + h * 0.5 - 1.5, 3.0, 3.0, argb);
         self.fill_ellipse(x + w - 6.0, y2 + h * 0.5 - 1.5, 3.0, 3.0, argb);
     }
 
     pub fn draw_nav_tools(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
-        // Minimalist vertical pulse / diagnostic bars like screenshot tab 2
-        let bw = sz * 0.18;
-        let base = cy + sz * 0.42;
-        self.draw_line_round(cx - sz * 0.32, base, cx - sz * 0.32, cy + sz * 0.04, argb, bw.max(1.8));
-        self.draw_line_round(cx, base, cx, cy - sz * 0.38, argb, bw.max(1.8));
-        self.draw_line_round(cx + sz * 0.32, base, cx + sz * 0.32, cy - sz * 0.14, argb, bw.max(1.8));
+        // Corporate precision diagnostic sliders
+        let half = sz * 0.44;
+        let y1 = cy - sz * 0.28;
+        let y2 = cy;
+        let y3 = cy + sz * 0.28;
+        self.draw_line_round(cx - half, y1, cx + half, y1, argb, 1.5);
+        self.draw_line_round(cx - half, y2, cx + half, y2, argb, 1.5);
+        self.draw_line_round(cx - half, y3, cx + half, y3, argb, 1.5);
+        self.fill_ellipse(cx - half * 0.45 - 2.2, y1 - 2.2, 4.4, 4.4, argb);
+        self.fill_ellipse(cx + half * 0.35 - 2.2, y2 - 2.2, 4.4, 4.4, argb);
+        self.fill_ellipse(cx - half * 0.15 - 2.2, y3 - 2.2, 4.4, 4.4, argb);
     }
 
     pub fn draw_nav_logs(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
@@ -606,14 +736,14 @@ impl GpCanvas {
         let x = cx - w * 0.5;
         let y = cy - h * 0.5;
         self.draw_round_rect(x, y, w, h, 2.5, argb, 1.5);
-        self.draw_line_round(x + 4.0, y + h * 0.34, x + w - 4.0, y + h * 0.34, argb, 1.4);
-        self.draw_line_round(x + 4.0, y + h * 0.56, x + w - 4.0, y + h * 0.56, argb, 1.4);
-        self.draw_line_round(x + 4.0, y + h * 0.78, x + w * 0.65, y + h * 0.78, argb, 1.4);
+        self.draw_line_round(x + 4.0, y + h * 0.33, x + w - 4.0, y + h * 0.33, argb, 1.4);
+        self.draw_line_round(x + 4.0, y + h * 0.55, x + w - 4.0, y + h * 0.55, argb, 1.4);
+        self.draw_line_round(x + 4.0, y + h * 0.77, x + w * 0.64, y + h * 0.77, argb, 1.4);
     }
 
     pub fn draw_nav_settings(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
-        let r_outer = sz * 0.38;
-        let r_inner = sz * 0.16;
+        let r_outer = sz * 0.37;
+        let r_inner = sz * 0.15;
         self.draw_ellipse(
             cx - r_outer,
             cy - r_outer,
@@ -634,11 +764,73 @@ impl GpCanvas {
             let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
             let dx = angle.cos();
             let dy = angle.sin();
-            let r1 = r_outer * 0.88;
-            let r2 = sz * 0.49;
+            let r1 = r_outer * 0.90;
+            let r2 = sz * 0.48;
             self.draw_line_round(cx + dx * r1, cy + dy * r1, cx + dx * r2, cy + dy * r2, argb, 1.6);
             self.draw_line_round(cx - dx * r1, cy - dy * r1, cx - dx * r2, cy - dy * r2, argb, 1.6);
         }
+    }
+
+    pub fn draw_tooltip_pill(&self, cx: f32, bottom_y: f32, label: &str, alpha_01: f32, dpi: u32) {
+        let a = alpha_01.clamp(0.0, 1.0);
+        if a <= 0.02 || label.is_empty() {
+            return;
+        }
+        let scale_f = dpi as f32 / 96.0;
+        let w = (label.chars().count() as f32 * 7.2 + 24.0).max(66.0) * scale_f;
+        let h = 25.0 * scale_f;
+        let x = cx - w * 0.5;
+        let y = bottom_y - h;
+
+        let bg_a = ((0xF4 as f32) * a) as u8;
+        let bd_a = ((0xFF as f32) * a) as u8;
+        let tx_a = ((0xFF as f32) * a) as u8;
+
+        self.fill_round_rect(x, y, w, h, 6.0 * scale_f, with_alpha(theme::BG_TOOLTIP, bg_a));
+        self.draw_round_rect(
+            x,
+            y,
+            w,
+            h,
+            6.0 * scale_f,
+            with_alpha(theme::BORDER_TOOLTIP, bd_a),
+            1.0,
+        );
+
+        // Tiny pointer triangle below tooltip
+        let tri_w = 5.0 * scale_f;
+        let tri_h = 4.0 * scale_f;
+        unsafe {
+            let mut tri: *mut GpPath = null_mut();
+            if GdipCreatePath(FILL_MODE_ALTERNATE, &mut tri) == 0 && !tri.is_null() {
+                GdipAddPathLine(tri, cx - tri_w, y + h - 0.5, cx + tri_w, y + h - 0.5);
+                GdipAddPathLine(tri, cx + tri_w, y + h - 0.5, cx, y + h + tri_h);
+                GdipClosePathFigure(tri);
+                let mut brush: *mut GpSolidFill = null_mut();
+                if GdipCreateSolidFill(with_alpha(theme::BG_TOOLTIP, bg_a), &mut brush) == 0
+                    && !brush.is_null()
+                {
+                    GdipFillPath(self.graphics, brush as *mut GpBrush, tri);
+                    GdipDeleteBrush(brush as *mut GpBrush);
+                }
+                GdipDeletePath(tri);
+            }
+        }
+
+        self.draw_text_ex(
+            label,
+            x,
+            y,
+            w,
+            h,
+            11.0 * scale_f,
+            true,
+            with_alpha(theme::TEXT_PRIMARY, tx_a),
+            true,
+            true,
+            true,
+            FontRole::Display,
+        );
     }
 
     pub fn draw_text(
@@ -654,7 +846,20 @@ impl GpCanvas {
         center_h: bool,
         center_v: bool,
     ) {
-        self.draw_text_ex(text, x, y, w, h, size_px, bold, argb, center_h, center_v, false);
+        self.draw_text_ex(
+            text,
+            x,
+            y,
+            w,
+            h,
+            size_px,
+            bold,
+            argb,
+            center_h,
+            center_v,
+            false,
+            FontRole::Body,
+        );
     }
 
     pub fn draw_text_ellipsis(
@@ -670,7 +875,78 @@ impl GpCanvas {
         center_h: bool,
         center_v: bool,
     ) {
-        self.draw_text_ex(text, x, y, w, h, size_px, bold, argb, center_h, center_v, true);
+        self.draw_text_ex(
+            text,
+            x,
+            y,
+            w,
+            h,
+            size_px,
+            bold,
+            argb,
+            center_h,
+            center_v,
+            true,
+            FontRole::Body,
+        );
+    }
+
+    pub fn draw_text_display(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        bold: bool,
+        argb: u32,
+        center_h: bool,
+        center_v: bool,
+    ) {
+        self.draw_text_ex(
+            text,
+            x,
+            y,
+            w,
+            h,
+            size_px,
+            bold,
+            argb,
+            center_h,
+            center_v,
+            true,
+            FontRole::Display,
+        );
+    }
+
+    pub fn draw_text_mono(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size_px: f32,
+        bold: bool,
+        argb: u32,
+        center_h: bool,
+        center_v: bool,
+    ) {
+        self.draw_text_ex(
+            text,
+            x,
+            y,
+            w,
+            h,
+            size_px,
+            bold,
+            argb,
+            center_h,
+            center_v,
+            true,
+            FontRole::Mono,
+        );
     }
 
     fn draw_text_ex(
@@ -686,16 +962,17 @@ impl GpCanvas {
         center_h: bool,
         center_v: bool,
         single_line_ellipsis: bool,
+        role: FontRole,
     ) {
-        if self.family.is_null() || text.is_empty() || w <= 0.0 || h <= 0.0 {
+        let family = self.font_family_for(role, bold);
+        if family.is_null() || text.is_empty() || w <= 0.0 || h <= 0.0 {
             return;
         }
         let wide: Vec<u16> = text.encode_utf16().collect();
         let style = if bold { 1 } else { 0 };
         unsafe {
             let mut font: *mut GpFont = null_mut();
-            if GdipCreateFont(self.family, size_px, style, UnitPixel, &mut font) != 0
-                || font.is_null()
+            if GdipCreateFont(family, size_px, style, UnitPixel, &mut font) != 0 || font.is_null()
             {
                 return;
             }
@@ -765,8 +1042,14 @@ impl GpCanvas {
 impl Drop for GpCanvas {
     fn drop(&mut self) {
         unsafe {
-            if !self.family.is_null() {
-                GdipDeleteFontFamily(self.family);
+            if !self.family_display.is_null() {
+                GdipDeleteFontFamily(self.family_display);
+            }
+            if !self.family_body.is_null() {
+                GdipDeleteFontFamily(self.family_body);
+            }
+            if !self.family_mono.is_null() {
+                GdipDeleteFontFamily(self.family_mono);
             }
             if !self.graphics.is_null() {
                 GdipDeleteGraphics(self.graphics);
@@ -785,6 +1068,39 @@ unsafe fn create_round_pen(argb: u32, stroke: f32) -> *mut GpPen {
     } else {
         null_mut()
     }
+}
+
+unsafe fn create_beveled_bar_path(
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    half_width: f32,
+) -> *mut GpPath {
+    let mut path: *mut GpPath = null_mut();
+    if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) != 0 || path.is_null() {
+        return null_mut();
+    }
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = (dx * dx + dy * dy).sqrt().max(0.001);
+    let nx = -dy / len * half_width;
+    let ny = dx / len * half_width;
+
+    let p1x = x1 + nx;
+    let p1y = y1 + ny;
+    let p2x = x2 + nx;
+    let p2y = y2 + ny;
+    let p3x = x2 - nx;
+    let p3y = y2 - ny;
+    let p4x = x1 - nx;
+    let p4y = y1 - ny;
+
+    GdipAddPathLine(path, p1x, p1y, p2x, p2y);
+    GdipAddPathLine(path, p2x, p2y, p3x, p3y);
+    GdipAddPathLine(path, p3x, p3y, p4x, p4y);
+    GdipClosePathFigure(path);
+    path
 }
 
 unsafe fn create_classic_shield_path(x: f32, y: f32, w: f32, h: f32) -> *mut GpPath {

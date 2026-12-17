@@ -1,7 +1,7 @@
-/// ARGB colors (`0xAARRGGBB`) inspired by ultra-clean portrait cybersecurity utilities.
-pub const BG_TOP: u32 = 0xFF0A_0E17;
-pub const BG_BOTTOM: u32 = 0xFF08_0C14;
-pub const BG_HEADER: u32 = 0xFF0A_0E17;
+/// ARGB colors (`0xAARRGGBB`) inspired by ultra-clean corporate cybersecurity utilities.
+pub const BG_TOP: u32 = 0xFF09_0D16;
+pub const BG_BOTTOM: u32 = 0xFF07_0B12;
+pub const BG_HEADER: u32 = 0xFF09_0D16;
 pub const BG_CARD: u32 = 0xFF11_1724;
 pub const BG_CARD_HOVER: u32 = 0xFF17_2031;
 pub const BG_CARD_SELECTED: u32 = 0xFF12_2235;
@@ -13,13 +13,16 @@ pub const BG_NAV: u32 = 0xFF08_0C13;
 pub const BG_NAV_ACTIVE: u32 = 0xFF0F_2133;
 pub const BG_OVERLAY: u32 = 0xDE05_0810;
 
+pub const BG_TOOLTIP: u32 = 0xF416_2033;
+pub const BORDER_TOOLTIP: u32 = 0xFF2B_3F60;
+
 pub const BORDER_SUBTLE: u32 = 0xFF18_2234;
 pub const BORDER_CARD: u32 = 0xFF21_2E45;
 pub const BORDER_ACTIVE: u32 = 0xFF38_BDF8;
 
-pub const ORB_TOP: u32 = 0xFF1F_2738;
-pub const ORB_BOT: u32 = 0xFF13_1825;
-pub const ORB_RIM: u32 = 0xFF2B_364C;
+pub const ORB_TOP: u32 = 0xFF1C_2434;
+pub const ORB_BOT: u32 = 0xFF10_1522;
+pub const ORB_RIM: u32 = 0xFF2A_364C;
 
 pub const CTA_SKY: u32 = 0xFF38_BDF8;
 pub const CTA_SKY_HOVER: u32 = 0xFF56_CBFA;
@@ -66,4 +69,18 @@ pub fn scale(px: i32, dpi: u32) -> i32 {
 
 pub fn scalef(px: f32, dpi: u32) -> f32 {
     px * (dpi as f32 / 96.0)
+}
+
+pub fn with_alpha(argb: u32, alpha: u8) -> u32 {
+    (argb & 0x00FF_FFFF) | ((alpha as u32) << 24)
+}
+
+pub fn lerp_argb(c1: u32, c2: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp_ch = |shift: u32| -> u32 {
+        let a = ((c1 >> shift) & 0xFF) as f32;
+        let b = ((c2 >> shift) & 0xFF) as f32;
+        (a + (b - a) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (lerp_ch(24) << 24) | (lerp_ch(16) << 16) | (lerp_ch(8) << 8) | lerp_ch(0)
 }
