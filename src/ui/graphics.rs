@@ -945,6 +945,37 @@ impl GpCanvas {
         }
     }
 
+    pub fn draw_next_track_icon(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
+        let tx_l = cx - sz * 0.36;
+        let tx_r = cx + sz * 0.14;
+        let ty = sz * 0.36;
+        unsafe {
+            let mut path: *mut GpPath = null_mut();
+            if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
+                GdipAddPathLine(path, tx_l, cy - ty, tx_r, cy);
+                GdipAddPathLine(path, tx_r, cy, tx_l, cy + ty);
+                GdipClosePathFigure(path);
+                let mut brush: *mut GpSolidFill = null_mut();
+                if GdipCreateSolidFill(argb, &mut brush) == 0 && !brush.is_null() {
+                    GdipFillPath(self.graphics, brush as *mut GpBrush, path);
+                    GdipDeleteBrush(brush as *mut GpBrush);
+                }
+                GdipDeletePath(path);
+            }
+        }
+        let bar_w = (sz * 0.16).max(2.0);
+        let bar_h = sz * 0.72;
+        self.fill_round_rect(
+            cx + sz * 0.22,
+            cy - bar_h * 0.5,
+            bar_w,
+            bar_h,
+            bar_w * 0.4,
+            argb,
+        );
+    }
+
+    /// Demoscene Mirrored Segmented-LED Spectrum + Glowing Center Oscilloscope Visualizer.
     pub fn draw_music_visualizer(
         &self,
         x: f32,
@@ -952,50 +983,111 @@ impl GpCanvas {
         w: f32,
         h: f32,
         anim_time: f32,
+        bpm: f32,
         playing: bool,
     ) {
-        const BARS: usize = 22;
-        if w <= 12.0 || h <= 6.0 {
+        const COLS: usize = 28;
+        const SCOPE_PTS: usize = 36;
+        if w <= 24.0 || h <= 12.0 {
             return;
         }
         let pal = theme::p();
-        let slot = w / BARS as f32;
-        let bar_w = (slot * 0.58).max(2.5);
-        let beat = anim_time * std::f32::consts::TAU * 2.0; // 120 BPM pulse
-        let bottom = y + h;
 
-        for i in 0..BARS {
+        // Recessed dark analyzer chamber
+        self.fill_round_rect(x, y, w, h, 6.0, with_alpha(pal.bg_bottom, 230));
+        self.draw_round_rect(x, y, w, h, 6.0, pal.border_subtle, 1.0);
+
+        let pad_x = 6.0;
+        let pad_y = 4.0;
+        let inner_x = x + pad_x;
+        let inner_w = (w - pad_x * 2.0).max(16.0);
+        let mid_y = y + h * 0.5;
+        let half_h = (h * 0.5 - pad_y).max(4.0);
+
+        // Faint horizontal center baseline
+        self.draw_line_round(
+            inner_x,
+            mid_y,
+            inner_x + inner_w,
+            mid_y,
+            with_alpha(pal.border_card, 140),
+            1.0,
+        );
+
+        let beat = anim_time * std::f32::consts::TAU * (bpm / 60.0);
+        let slot = inner_w / COLS as f32;
+        let col_w = (slot * 0.62).max(2.6);
+        let seg_h = 2.2f32;
+        let seg_gap = 1.4f32;
+        let seg_pitch = seg_h + seg_gap;
+        let max_segs = ((half_h / seg_pitch).floor() as usize).max(2);
+
+        for i in 0..COLS {
             let fi = i as f32;
-            let center_dist = ((fi / (BARS - 1) as f32) - 0.5).abs() * 2.0;
-            let env = 1.0 - center_dist * 0.42;
+            let norm = fi / (COLS - 1) as f32;
+            let bass_boost = 1.0 - (norm - 0.18).abs().min(1.0) * 0.25;
             let level = if playing {
-                let w1 = 0.5 + 0.5 * (beat + fi * 0.62).sin();
-                let w2 = 0.5 + 0.5 * (beat * 1.5 - fi * 0.91).cos();
-                let w3 = 0.5 + 0.5 * (beat * 0.75 + fi * 1.35).sin();
-                (0.18 + (0.46 * w1 + 0.34 * w2 + 0.20 * w3) * 0.80 * env).clamp(0.14, 1.0)
+                let b1 = 0.5 + 0.5 * (beat * 1.0 + fi * 0.45).sin();
+                let b2 = 0.5 + 0.5 * (beat * 2.0 - fi * 0.85).cos();
+                let b3 = 0.5 + 0.5 * (beat * 0.5 + fi * 1.42).sin();
+                let kick_pump = (-((beat / std::f32::consts::TAU).fract()) * 3.2).exp();
+                ((0.18 + 0.52 * (0.45 * b1 + 0.35 * b2 + 0.20 * b3) + 0.30 * kick_pump * (1.0 - norm * 0.65))
+                    * bass_boost)
+                    .clamp(0.12, 1.0)
             } else {
-                0.15 + 0.04 * (fi * 0.8).sin().abs()
+                0.10
             };
 
-            let bh = (h * level).max(3.0);
-            let bx = x + fi * slot + (slot - bar_w) * 0.5;
-            let by = bottom - bh;
-
-            if playing {
-                let bar_col = lerp_argb(pal.grad_cyan_bot, pal.grad_cyan_top, level);
-                self.fill_round_rect(bx, by, bar_w, bh, bar_w * 0.45, bar_col);
-                let cap_y = (by - 3.2).max(y);
-                let cap_col = if level > 0.78 { pal.warn_amber } else { pal.accent_cyan };
-                self.fill_round_rect(bx, cap_y, bar_w, 2.0, 1.0, cap_col);
+            let active_segs = if playing {
+                ((level * max_segs as f32).round() as usize).clamp(1, max_segs)
             } else {
-                self.fill_round_rect(
-                    bx,
-                    by,
-                    bar_w,
-                    bh,
-                    bar_w * 0.45,
-                    with_alpha(pal.text_muted, 115),
-                );
+                1
+            };
+
+            let cx_col = inner_x + fi * slot + (slot - col_w) * 0.5;
+            for s in 0..active_segs {
+                let zone = (s + 1) as f32 / max_segs as f32;
+                let led_col = if !playing {
+                    with_alpha(pal.text_muted, 95)
+                } else if zone > 0.78 {
+                    lerp_argb(pal.warn_amber, pal.danger_red, (zone - 0.78) / 0.22)
+                } else if zone > 0.44 {
+                    lerp_argb(pal.accent_cyan, pal.success_green, (zone - 0.44) / 0.34)
+                } else {
+                    with_alpha(pal.accent_cyan, 210)
+                };
+
+                let dy = 1.6 + (s as f32) * seg_pitch;
+                let y_up = mid_y - dy - seg_h;
+                let y_dn = mid_y + dy;
+                if y_up >= y + 2.0 {
+                    self.fill_round_rect(cx_col, y_up, col_w, seg_h, 0.8, led_col);
+                }
+                if y_dn + seg_h <= y + h - 2.0 {
+                    self.fill_round_rect(cx_col, y_dn, col_w, seg_h, 0.8, led_col);
+                }
+            }
+        }
+
+        // Live Glowing Oscilloscope Waveform Ribbon across center axis
+        if playing {
+            let glow_col = with_alpha(pal.accent_cyan, 110);
+            let core_col = with_alpha(pal.text_primary, 220);
+            let mut prev_x = inner_x;
+            let mut prev_y = mid_y;
+            for p in 0..SCOPE_PTS {
+                let u = p as f32 / (SCOPE_PTS - 1) as f32;
+                let px = inner_x + u * inner_w;
+                let env = (u * std::f32::consts::PI).sin();
+                let wave = (u * 14.0 + beat * 2.2).sin() * 0.62
+                    + (u * 29.0 - beat * 3.1).cos() * 0.38;
+                let py = mid_y + wave * env * (half_h * 0.56);
+                if p > 0 {
+                    self.draw_line_round(prev_x, prev_y, px, py, glow_col, 3.0);
+                    self.draw_line_round(prev_x, prev_y, px, py, core_col, 1.25);
+                }
+                prev_x = px;
+                prev_y = py;
             }
         }
     }

@@ -23,7 +23,7 @@ use crate::core::vaccine::{
 };
 use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_info, show_warn};
 use crate::ui::graphics::{GdiplusGuard, GpCanvas, OrbVisualState};
-use crate::ui::music::{self, MusicSourceKind, DEV_MUSIC_YT_TITLE, DEV_MUSIC_YT_URL};
+use crate::ui::music::{self, MusicSourceKind, KEYGEN_TRACKS};
 use crate::ui::qr::{easter_egg_qr, EASTER_EGG_URL, GITHUB_PROFILE_URL};
 use crate::ui::sound;
 use crate::ui::theme::{self, scale, scalef, ThemeId};
@@ -119,8 +119,8 @@ enum ActionId {
     OpenGithubProfile,
     OpenEasterEgg,
     ToggleDevMusic,
+    NextDevTrack,
     PickDevMusicFile,
-    OpenDevMusicUrl,
     RetryMandatoryUpdate,
     ExitApp,
     SelectDrive(usize),
@@ -556,7 +556,10 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             if state.settings.enable_ui_sounds {
                 sound::play_click();
                 if state.active_tab == NavTab::Developer && !state.music_user_paused {
-                    let _ = music::start_or_resume(state.settings.dev_music_path.as_deref());
+                    let _ = music::start_or_resume(
+                        state.settings.dev_music_path.as_deref(),
+                        state.settings.dev_track_index,
+                    );
                 }
             } else {
                 music::pause();
@@ -620,7 +623,10 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 state.tab_anim = 0.0;
                 if tab == NavTab::Developer {
                     if state.settings.enable_ui_sounds && !state.music_user_paused {
-                        let _ = music::start_or_resume(state.settings.dev_music_path.as_deref());
+                        let _ = music::start_or_resume(
+                            state.settings.dev_music_path.as_deref(),
+                            state.settings.dev_track_index,
+                        );
                     }
                 } else if prev_tab == NavTab::Developer {
                     music::pause();
@@ -1206,9 +1212,40 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 state.music_user_paused = true;
             } else {
                 state.music_user_paused = false;
-                if let Err(e) = music::start_or_resume(state.settings.dev_music_path.as_deref()) {
+                if let Err(e) = music::start_or_resume(
+                    state.settings.dev_music_path.as_deref(),
+                    state.settings.dev_track_index,
+                ) {
                     state.push_log(LogTone::Warn, e);
                 }
+            }
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
+        ActionId::NextDevTrack => {
+            if state.settings.dev_music_path.take().is_some() {
+                state.settings.dev_track_index = 0;
+            } else {
+                state.settings.dev_track_index =
+                    (state.settings.dev_track_index + 1) % KEYGEN_TRACKS.len();
+            }
+            let _ = save_settings(&state.settings);
+            state.music_user_paused = false;
+            music::stop_and_close();
+            match music::start_or_resume(None, state.settings.dev_track_index) {
+                Ok(MusicSourceKind::KeygenTrack(idx)) => {
+                    let meta = KEYGEN_TRACKS[idx % KEYGEN_TRACKS.len()];
+                    state.push_log(
+                        LogTone::Info,
+                        format!(
+                            "Keygen parça ({}/{}): {}",
+                            idx + 1,
+                            KEYGEN_TRACKS.len(),
+                            meta.title
+                        ),
+                    );
+                }
+                Ok(MusicSourceKind::LocalFile(_)) => {}
+                Err(e) => state.push_log(LogTone::Warn, e),
             }
             unsafe { InvalidateRect(state.hwnd, null(), 0) };
         }
@@ -1218,14 +1255,17 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 let _ = save_settings(&state.settings);
                 state.music_user_paused = false;
                 music::stop_and_close();
-                match music::start_or_resume(state.settings.dev_music_path.as_deref()) {
+                match music::start_or_resume(
+                    state.settings.dev_music_path.as_deref(),
+                    state.settings.dev_track_index,
+                ) {
                     Ok(MusicSourceKind::LocalFile(name)) => {
                         state.push_log(
                             LogTone::Success,
-                            format!("Geliştirici müziği yüklendi: {name}"),
+                            format!("Özel müzik yüklendi: {name}"),
                         );
                     }
-                    Ok(MusicSourceKind::BuiltinSynth) => {}
+                    Ok(MusicSourceKind::KeygenTrack(_)) => {}
                     Err(e) => {
                         state.push_log(LogTone::Error, e.clone());
                         show_warn(state.hwnd, "Müzik Çalma Hatası", &e);
@@ -1233,16 +1273,6 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 }
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
             }
-        }
-        ActionId::OpenDevMusicUrl => {
-            music::pause();
-            state.music_user_paused = true;
-            open_url_in_browser(DEV_MUSIC_YT_URL);
-            state.push_log(
-                LogTone::Info,
-                format!("{DEV_MUSIC_YT_TITLE} YouTube Music üzerinde açıldı."),
-            );
-            unsafe { InvalidateRect(state.hwnd, null(), 0) };
         }
         ActionId::RetryMandatoryUpdate
         | ActionId::ExitApp
@@ -3727,9 +3757,9 @@ fn render_tab_developer(
         scalef(7.5, dpi),
     );
 
-    // Card 3: Bottom Music Player & Animated Equalizer Visualizer (anchored at bottom)
-    let mus_h = scale(74, dpi);
-    let mus_y = (bottom - mus_h - scale(8, dpi)).max(qr_card_y + qr_card_h + scale(9, dpi));
+    // Card 3: Bottom Keygen Music Player & Mirrored LED + Oscilloscope Equalizer
+    let mus_h = scale(80, dpi);
+    let mus_y = (bottom - mus_h - scale(6, dpi)).max(qr_card_y + qr_card_h + scale(8, dpi));
     let playing = music::is_playing();
     let mus_border = if playing {
         theme::with_alpha(pal.accent_cyan, (120.0 + 90.0 * pulse) as u8)
@@ -3798,12 +3828,45 @@ fn render_tab_developer(
         enabled: true,
     });
 
-    let yt_w = scale(38, dpi);
-    let mp3_w = scale(46, dpi);
+    let mp3_w = scale(44, dpi);
+    let next_w = scale(34, dpi);
     let abtn_h = scale(28, dpi);
     let abtn_y = mus_y + (mus_h - abtn_h) / 2;
-    let yt_x = pad + card_w - scale(12, dpi) - yt_w;
-    let mp3_x = yt_x - scale(6, dpi) - mp3_w;
+    let mp3_x = pad + card_w - scale(12, dpi) - mp3_w;
+    let next_x = mp3_x - scale(6, dpi) - next_w;
+
+    let next_hov = state.hovered_action == Some(ActionId::NextDevTrack);
+    canvas.fill_round_rect(
+        next_x as f32,
+        abtn_y as f32,
+        next_w as f32,
+        abtn_h as f32,
+        scalef(7.0, dpi),
+        if next_hov { pal.btn_sec_hover } else { pal.btn_sec_bg },
+    );
+    canvas.draw_round_rect(
+        next_x as f32,
+        abtn_y as f32,
+        next_w as f32,
+        abtn_h as f32,
+        scalef(7.0, dpi),
+        if next_hov { pal.border_active } else { pal.border_card },
+        1.0,
+    );
+    canvas.draw_next_track_icon(
+        next_x as f32 + next_w as f32 * 0.5,
+        abtn_y as f32 + abtn_h as f32 * 0.5,
+        scalef(12.0, dpi),
+        if next_hov { pal.accent_cyan } else { pal.text_primary },
+    );
+    state.hitboxes.push(HitBox {
+        x: next_x,
+        y: abtn_y,
+        w: next_w,
+        h: abtn_h,
+        action: ActionId::NextDevTrack,
+        enabled: true,
+    });
 
     draw_pill_btn(
         canvas,
@@ -3817,25 +3880,7 @@ fn render_tab_developer(
         ActionId::PickDevMusicFile,
         pal.btn_sec_bg,
         pal.btn_sec_hover,
-        pal.text_primary,
-        pal.border_card,
-        true,
-        scalef(10.0, dpi),
-        scalef(7.0, dpi),
-    );
-    draw_pill_btn(
-        canvas,
-        &mut state.hitboxes,
-        state.hovered_action,
-        yt_x,
-        abtn_y,
-        yt_w,
-        abtn_h,
-        "YT",
-        ActionId::OpenDevMusicUrl,
-        pal.btn_sec_bg,
-        pal.btn_sec_hover,
-        pal.warn_amber,
+        pal.text_secondary,
         pal.border_card,
         true,
         scalef(10.0, dpi),
@@ -3843,47 +3888,71 @@ fn render_tab_developer(
     );
 
     let mid_x = pb_x + pb_sz + scale(12, dpi);
-    let mid_w = (mp3_x - scale(10, dpi) - mid_x).max(scale(80, dpi));
+    let mid_w = (next_x - scale(10, dpi) - mid_x).max(scale(80, dpi));
+    let active_idx = state.settings.dev_track_index % KEYGEN_TRACKS.len();
     let (track_title, src_tag) = match music::current_source() {
-        Some(MusicSourceKind::LocalFile(name)) => (name, if playing { "Çalıyor • Yerel MP3" } else { "Yerel MP3" }),
-        Some(MusicSourceKind::BuiltinSynth) | None => (
-            DEV_MUSIC_YT_TITLE.to_string(),
-            if playing { "Çalıyor • Dahili Synth" } else { "Duraklatıldı" },
+        Some(MusicSourceKind::LocalFile(name)) => (
+            name,
+            if playing {
+                "Çalıyor • Yerel MP3".to_string()
+            } else {
+                "Duraklatıldı • MP3".to_string()
+            },
         ),
+        Some(MusicSourceKind::KeygenTrack(idx)) => {
+            let meta = KEYGEN_TRACKS[idx % KEYGEN_TRACKS.len()];
+            (
+                format!("{}/{} • {}", idx + 1, KEYGEN_TRACKS.len(), meta.title),
+                if playing {
+                    format!("{} BPM • KEYGEN", meta.bpm as i32)
+                } else {
+                    "Duraklatıldı".to_string()
+                },
+            )
+        }
+        None => {
+            let meta = KEYGEN_TRACKS[active_idx];
+            (
+                format!("{}/{} • {}", active_idx + 1, KEYGEN_TRACKS.len(), meta.title),
+                "Duraklatıldı".to_string(),
+            )
+        }
     };
-    let status_w = scale(118, dpi);
+    let status_w = scale(112, dpi);
     let title_w = (mid_w - status_w - scale(4, dpi)).max(scale(60, dpi));
     canvas.draw_text_ellipsis(
         &track_title,
         mid_x as f32,
-        (mus_y + scale(9, dpi)) as f32,
+        (mus_y + scale(8, dpi)) as f32,
         title_w as f32,
         scale(18, dpi) as f32,
-        scalef(11.5, dpi),
+        scalef(11.0, dpi),
         true,
         pal.text_primary,
         false,
         true,
     );
-    canvas.draw_text_ellipsis(
-        src_tag,
+    canvas.draw_text_mono(
+        &src_tag,
         (mid_x + title_w + scale(4, dpi)) as f32,
-        (mus_y + scale(10, dpi)) as f32,
+        (mus_y + scale(9, dpi)) as f32,
         status_w as f32,
         scale(17, dpi) as f32,
-        scalef(9.5, dpi),
-        false,
+        scalef(9.2, dpi),
+        true,
         if playing { pal.accent_cyan } else { pal.text_muted },
         false,
         true,
     );
 
+    let bpm = music::active_track_bpm(state.settings.dev_track_index);
     canvas.draw_music_visualizer(
         mid_x as f32,
-        (mus_y + scale(33, dpi)) as f32,
+        (mus_y + scale(31, dpi)) as f32,
         mid_w as f32,
-        scale(30, dpi) as f32,
+        scale(39, dpi) as f32,
         state.anim_time,
+        bpm,
         playing,
     );
 }

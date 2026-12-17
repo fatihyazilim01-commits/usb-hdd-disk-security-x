@@ -1,6 +1,6 @@
 [package]
 name = "usb_hdd_disk_security_x"
-version = "1.9.0"
+version = "1.10.0"
 edition = "2021"
 authors = ["USB HDD DISK SECURITY X"]
 description = "Portable Windows 7-11 USB & External HDD Write-Protection, Integrity & Shortcut-Virus Guard"
