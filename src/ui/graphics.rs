@@ -7,9 +7,10 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateLineBrushFromRect, GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill,
     GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont, GdipDeleteFontFamily,
     GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDeleteStringFormat, GdipDisposeImage,
-    GdipDrawArc, GdipDrawEllipse, GdipDrawImageRectI, GdipDrawLine, GdipDrawPath, GdipDrawString,
-    GdipFillEllipse, GdipFillPath, GdipFillRectangle, GdipSetPenEndCap, GdipSetPenLineJoin,
-    GdipSetPenStartCap, GdipSetSmoothingMode, GdipSetStringFormatAlign,
+    GdipDrawArc, GdipDrawEllipse, GdipDrawImageRectI, GdipDrawLine, GdipDrawPath,
+    GdipDrawRectangle, GdipDrawString, GdipFillEllipse, GdipFillPath, GdipFillRectangle,
+    GdipSetInterpolationMode, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap,
+    GdipSetSmoothingMode, GdipSetStringFormatAlign,
     GdipSetStringFormatFlags, GdipSetStringFormatLineAlign, GdipSetStringFormatTrimming,
     GdipSetTextRenderingHint, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpBitmap,
     GpBrush, GpFont, GpFontFamily, GpGraphics, GpImage, GpLineGradient, GpPath, GpPen, GpSolidFill,
@@ -19,6 +20,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 
 const SMOOTHING_MODE_HIGH_QUALITY: i32 = 4;
+const INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC: i32 = 7;
 const TEXT_RENDERING_CLEAR_TYPE: i32 = 5;
 const FILL_MODE_ALTERNATE: i32 = 0;
 const STRING_FORMAT_FLAGS_NO_WRAP: i32 = 0x1000;
@@ -98,6 +100,7 @@ impl GpCanvas {
             return None;
         }
         GdipSetSmoothingMode(graphics, SMOOTHING_MODE_HIGH_QUALITY);
+        GdipSetInterpolationMode(graphics, INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC);
         GdipSetTextRenderingHint(graphics, TEXT_RENDERING_CLEAR_TYPE);
 
         let family_display = load_first_font_family(&[
@@ -254,6 +257,19 @@ impl GpCanvas {
                 self.fill_round_rect(x, y, w, h, radius, top);
             }
             GdipDeletePath(path);
+        }
+    }
+
+    pub fn draw_rect(&self, x: f32, y: f32, w: f32, h: f32, argb: u32, stroke_width: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let mut pen: *mut GpPen = null_mut();
+            if GdipCreatePen1(argb, stroke_width, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+                GdipDrawRectangle(self.graphics, pen, x, y, w, h);
+                GdipDeletePen(pen);
+            }
         }
     }
 

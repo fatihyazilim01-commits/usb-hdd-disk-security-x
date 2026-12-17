@@ -30,8 +30,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, LOGPIXELSX,
-    PAINTSTRUCT, SRCCOPY,
+    EndPaint, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC,
+    SelectObject, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,13 +39,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, IsIconic, KillTimer, LoadCursorW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetProcessDPIAware, SetTimer,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MINMAXINFO, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOW, WM_APP, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsZoomed, KillTimer, LoadCursorW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes,
+    SetProcessDPIAware, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -103,6 +107,9 @@ enum ActionId {
     RetryMandatoryUpdate,
     ExitApp,
     SelectDrive(usize),
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
 }
 
 #[derive(Clone)]
@@ -181,6 +188,7 @@ struct AppState {
     hovered_action: Option<ActionId>,
     tracking_mouse: bool,
     big_icon: HICON,
+    small_icon: HICON,
     mandatory_update: Option<MandatoryUpdateState>,
     // 60fps smooth animations
     anim_time: f32,
@@ -288,21 +296,45 @@ fn query_dpi_compat(hwnd: HWND) -> u32 {
     }
 }
 
-/// Requests dark title bar on Windows 10/11 via dynamic `GetProcAddress`; safely ignored on Windows 7/8.
-fn enable_dark_titlebar_compat(hwnd: HWND) {
+#[repr(C)]
+struct DwmMargins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+
+/// Enables frameless DWM shadow, dark mode, rounded corners (Win11), and thin border via dynamic lookup; Win7-safe.
+fn enable_frameless_dwm_compat(hwnd: HWND) {
     unsafe {
         let dwm_name = to_wide_null("dwmapi.dll");
         let dwm = LoadLibraryW(dwm_name.as_ptr());
         if dwm == 0 {
             return;
         }
-        let fn_name = b"DwmSetWindowAttribute\0";
-        if let Some(proc) = GetProcAddress(dwm, fn_name.as_ptr()) {
+        let fn_attr = b"DwmSetWindowAttribute\0";
+        if let Some(proc) = GetProcAddress(dwm, fn_attr.as_ptr()) {
             type DwmSetFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
             let f: DwmSetFn = std::mem::transmute(proc);
             let enabled: i32 = 1;
             let _ = f(hwnd, 20, &enabled as *const i32 as *const c_void, 4);
             let _ = f(hwnd, 19, &enabled as *const i32 as *const c_void, 4);
+            let corner_round: i32 = 2; // DWMWCP_ROUND on Win11
+            let _ = f(hwnd, 33, &corner_round as *const i32 as *const c_void, 4);
+            let border_bgr: u32 = 0x0034_2218; // Subtle BGR border matching #182234
+            let _ = f(hwnd, 34, &border_bgr as *const u32 as *const c_void, 4);
+        }
+        let fn_ext = b"DwmExtendFrameIntoClientArea\0";
+        if let Some(proc) = GetProcAddress(dwm, fn_ext.as_ptr()) {
+            type DwmExtFn = unsafe extern "system" fn(HWND, *const DwmMargins) -> i32;
+            let f: DwmExtFn = std::mem::transmute(proc);
+            let margins = DwmMargins {
+                cx_left_width: 0,
+                cx_right_width: 0,
+                cy_top_height: 1,
+                cy_bottom_height: 0,
+            };
+            let _ = f(hwnd, &margins);
         }
     }
 }
@@ -458,6 +490,29 @@ fn verify_pin_if_configured(state: &AppState) -> bool {
 }
 
 fn handle_action(state: &mut AppState, action: ActionId) {
+    match action {
+        ActionId::WindowMinimize => {
+            unsafe { ShowWindow(state.hwnd, SW_MINIMIZE) };
+            return;
+        }
+        ActionId::WindowMaximize => {
+            unsafe {
+                let cmd = if IsZoomed(state.hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindow(state.hwnd, cmd);
+            }
+            return;
+        }
+        ActionId::WindowClose => {
+            unsafe { PostMessageW(state.hwnd, WM_CLOSE, 0, 0) };
+            return;
+        }
+        _ => {}
+    }
+
     if state.mandatory_update.is_some() {
         match action {
             ActionId::RetryMandatoryUpdate => {
@@ -910,7 +965,11 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 post_worker_event(hwnd, WorkerEvent::VaccineFinished(res));
             });
         }
-        ActionId::RetryMandatoryUpdate | ActionId::ExitApp => {}
+        ActionId::RetryMandatoryUpdate
+        | ActionId::ExitApp
+        | ActionId::WindowMinimize
+        | ActionId::WindowMaximize
+        | ActionId::WindowClose => {}
     }
 }
 
@@ -1249,20 +1308,107 @@ fn render_header_and_banner(
     pad: i32,
 ) -> i32 {
     let dpi = state.dpi;
-    let header_h = scale(64, dpi);
-    let icon_sz = scale(30, dpi);
-    let icon_y = scale(15, dpi);
 
+    // Seamless integrated caption strip (drag area + native-feel min/max/close controls)
+    let caption_h = scale(30, dpi);
+    let sm_icon_sz = scale(16, dpi);
+    let sm_icon_y = (caption_h - sm_icon_sz) / 2;
+    canvas.draw_hicon(state.small_icon, pad, sm_icon_y, sm_icon_sz, sm_icon_sz);
+    canvas.draw_text_ellipsis(
+        APP_NAME,
+        (pad + sm_icon_sz + scale(8, dpi)) as f32,
+        scale(6, dpi) as f32,
+        (w - pad - scale(140, dpi)) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.0, dpi),
+        false,
+        theme::TEXT_MUTED,
+        false,
+        true,
+    );
+
+    let win_btn_w = scale(42, dpi);
+    let win_btn_h = caption_h;
+    let controls: [(ActionId, i32); 3] = [
+        (ActionId::WindowMinimize, w - win_btn_w * 3),
+        (ActionId::WindowMaximize, w - win_btn_w * 2),
+        (ActionId::WindowClose, w - win_btn_w),
+    ];
+    for (act, bx) in controls {
+        let hovered = state.hovered_action == Some(act);
+        if hovered {
+            let hover_bg = if act == ActionId::WindowClose {
+                0xFFDC_2626
+            } else {
+                0xFF1A_2436
+            };
+            canvas.fill_rect(bx as f32, 0.0, win_btn_w as f32, win_btn_h as f32, hover_bg);
+        }
+        let fg = if hovered {
+            0xFFFF_FFFF
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let cx = bx as f32 + win_btn_w as f32 * 0.5;
+        let cy = win_btn_h as f32 * 0.5;
+        match act {
+            ActionId::WindowMinimize => {
+                let half = scalef(5.0, dpi);
+                canvas.draw_line_round(cx - half, cy + scalef(1.0, dpi), cx + half, cy + scalef(1.0, dpi), fg, scalef(1.3, dpi));
+            }
+            ActionId::WindowMaximize => {
+                let zoomed = unsafe { IsZoomed(state.hwnd) != 0 };
+                if zoomed {
+                    let s = scalef(7.2, dpi);
+                    let off = scalef(2.2, dpi);
+                    canvas.draw_rect(cx - s * 0.5 + off, cy - s * 0.5 - off * 0.5, s, s, fg, scalef(1.2, dpi));
+                    canvas.fill_rect(cx - s * 0.5 - off * 0.5, cy - s * 0.5 + off * 0.5, s, s, if hovered { 0xFF1A_2436 } else { theme::BG_TOP });
+                    canvas.draw_rect(cx - s * 0.5 - off * 0.5, cy - s * 0.5 + off * 0.5, s, s, fg, scalef(1.2, dpi));
+                } else {
+                    let s = scalef(9.0, dpi);
+                    canvas.draw_rect(cx - s * 0.5, cy - s * 0.5, s, s, fg, scalef(1.25, dpi));
+                }
+            }
+            ActionId::WindowClose => {
+                let d = scalef(4.4, dpi);
+                canvas.draw_line_round(cx - d, cy - d, cx + d, cy + d, fg, scalef(1.35, dpi));
+                canvas.draw_line_round(cx - d, cy + d, cx + d, cy - d, fg, scalef(1.35, dpi));
+            }
+            _ => {}
+        }
+        state.hitboxes.push(HitBox {
+            x: bx,
+            y: 0,
+            w: win_btn_w,
+            h: win_btn_h,
+            action: act,
+            enabled: true,
+        });
+    }
+
+    // Unified Brand Header (continuous seamless dark surface, prominent larger shield logo)
+    let header_y = caption_h;
+    let header_h = scale(64, dpi);
+    let icon_sz = scale(46, dpi);
+    let icon_y = header_y + scale(9, dpi);
+
+    canvas.fill_ellipse(
+        (pad - scale(4, dpi)) as f32,
+        (icon_y - scale(4, dpi)) as f32,
+        (icon_sz + scale(8, dpi)) as f32,
+        (icon_sz + scale(8, dpi)) as f32,
+        theme::with_alpha(theme::ACCENT_CYAN, 26),
+    );
     canvas.draw_hicon(state.big_icon, pad, icon_y, icon_sz, icon_sz);
 
-    let tx = pad + icon_sz + scale(12, dpi);
+    let tx = pad + icon_sz + scale(13, dpi);
     canvas.draw_text_display(
         "USB Security X",
         tx as f32,
-        scale(11, dpi) as f32,
-        scale(136, dpi) as f32,
-        scale(22, dpi) as f32,
-        scalef(16.0, dpi),
+        (header_y + scale(10, dpi)) as f32,
+        scale(142, dpi) as f32,
+        scale(23, dpi) as f32,
+        scalef(16.5, dpi),
         true,
         theme::TEXT_PRIMARY,
         false,
@@ -1270,8 +1416,8 @@ fn render_header_and_banner(
     );
     canvas.draw_text_mono(
         &format!("v{APP_VERSION}"),
-        (tx + scale(134, dpi)) as f32,
-        scale(14, dpi) as f32,
+        (tx + scale(138, dpi)) as f32,
+        (header_y + scale(14, dpi)) as f32,
         scale(56, dpi) as f32,
         scale(18, dpi) as f32,
         scalef(10.5, dpi),
@@ -1283,7 +1429,7 @@ fn render_header_and_banner(
     canvas.draw_text_ellipsis(
         "Tak. Kilitle. Güvende kal.",
         tx as f32,
-        scale(35, dpi) as f32,
+        (header_y + scale(35, dpi)) as f32,
         scale(220, dpi) as f32,
         scale(17, dpi) as f32,
         scalef(11.5, dpi),
@@ -1312,7 +1458,7 @@ fn render_header_and_banner(
     let pill_w = scale(104, dpi);
     let pill_h = scale(27, dpi);
     let pill_x = w - pad - pill_w;
-    let pill_y = scale(18, dpi);
+    let pill_y = header_y + scale(18, dpi);
     canvas.fill_round_rect(
         pill_x as f32,
         pill_y as f32,
@@ -1343,7 +1489,7 @@ fn render_header_and_banner(
     );
 
     // Top Contextual Banner
-    let banner_y = header_h + scale(4, dpi);
+    let banner_y = header_y + header_h + scale(2, dpi);
     let banner_h = scale(56, dpi);
     let banner_w = w - pad * 2;
     canvas.fill_round_rect(
@@ -3083,6 +3229,17 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
     if state.mandatory_update.is_some() {
         render_mandatory_update_overlay(state, &canvas, w, h);
     }
+
+    if unsafe { IsZoomed(state.hwnd) == 0 } {
+        canvas.draw_rect(
+            0.5,
+            0.5,
+            w as f32 - 1.0,
+            h as f32 - 1.0,
+            theme::with_alpha(theme::BORDER_CARD, 190),
+            1.0,
+        );
+    }
 }
 
 unsafe extern "system" fn main_wnd_proc(
@@ -3098,7 +3255,8 @@ unsafe extern "system" fn main_wnd_proc(
         let state = &mut *state_ptr;
         state.hwnd = hwnd;
         state.dpi = query_dpi_compat(hwnd);
-        enable_dark_titlebar_compat(hwnd);
+        enable_frameless_dwm_compat(hwnd);
+        SetLayeredWindowAttributes(hwnd, 0, 238, LWA_ALPHA);
         SetTimer(hwnd, TIMER_ANIM_ID, 16, None);
         trigger_refresh(state);
         trigger_update_check(state, true);
@@ -3112,6 +3270,77 @@ unsafe extern "system" fn main_wnd_proc(
     let state = &mut *state_ptr;
 
     match msg {
+        WM_NCCALCSIZE => {
+            if wparam != 0 {
+                if IsZoomed(hwnd) != 0 {
+                    let ncp = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi: MONITORINFO = zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(mon, &mut mi) != 0 {
+                        ncp.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return 0;
+            }
+            0
+        }
+        WM_NCACTIVATE => 1,
+        WM_NCHITTEST => {
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr: RECT = zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            let x = sx - wr.left;
+            let y = sy - wr.top;
+            let w = wr.right - wr.left;
+            let h = wr.bottom - wr.top;
+            let in_hitbox = state
+                .hitboxes
+                .iter()
+                .any(|hb| hb.enabled && hb.contains(x, y));
+
+            if IsZoomed(hwnd) == 0 {
+                let edge = scale(6, state.dpi);
+                let on_left = x < edge;
+                let on_right = x >= w - edge;
+                let on_top = y < edge;
+                let on_bottom = y >= h - edge;
+                let outer_edge = x < 2 || x >= w - 2 || y < 2 || y >= h - 2;
+
+                if !in_hitbox || outer_edge {
+                    if on_top && on_left {
+                        return HTTOPLEFT as LRESULT;
+                    }
+                    if on_top && on_right {
+                        return HTTOPRIGHT as LRESULT;
+                    }
+                    if on_bottom && on_left {
+                        return HTBOTTOMLEFT as LRESULT;
+                    }
+                    if on_bottom && on_right {
+                        return HTBOTTOMRIGHT as LRESULT;
+                    }
+                    if on_left {
+                        return HTLEFT as LRESULT;
+                    }
+                    if on_right {
+                        return HTRIGHT as LRESULT;
+                    }
+                    if on_top {
+                        return HTTOP as LRESULT;
+                    }
+                    if on_bottom {
+                        return HTBOTTOM as LRESULT;
+                    }
+                }
+            }
+
+            if !in_hitbox && y < scale(96, state.dpi) {
+                return HTCAPTION as LRESULT;
+            }
+            HTCLIENT as LRESULT
+        }
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam as *mut MINMAXINFO);
             mmi.ptMinTrackSize.x = scale(500, state.dpi);
@@ -3320,8 +3549,8 @@ pub fn run_gui() -> Result<(), String> {
             hinstance,
             1usize as *const u16,
             IMAGE_ICON,
-            48,
-            48,
+            128,
+            128,
             LR_SHARED,
         )
     };
@@ -3330,8 +3559,8 @@ pub fn run_gui() -> Result<(), String> {
             hinstance,
             1usize as *const u16,
             IMAGE_ICON,
-            16,
-            16,
+            32,
+            32,
             LR_DEFAULTSIZE | LR_SHARED,
         )
     };
@@ -3398,6 +3627,7 @@ pub fn run_gui() -> Result<(), String> {
         hovered_action: None,
         tracking_mouse: false,
         big_icon,
+        small_icon,
         mandatory_update: None,
         anim_time: 0.0,
         busy_spin_deg: 0.0,
@@ -3412,7 +3642,7 @@ pub fn run_gui() -> Result<(), String> {
     let state_ptr = (&mut *state) as *mut AppState as *mut c_void;
     let hwnd = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_LAYERED,
             cls_name.as_ptr(),
             title_w.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -3434,6 +3664,15 @@ pub fn run_gui() -> Result<(), String> {
     }
 
     unsafe {
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         ShowWindow(hwnd, SW_SHOW);
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
