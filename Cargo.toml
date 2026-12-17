@@ -1,6 +1,6 @@
 [package]
 name = "usb_hdd_disk_security_x"
-version = "1.11.0"
+version = "1.11.1"
 edition = "2021"
 authors = ["USB HDD DISK SECURITY X"]
 description = "Portable Windows 7-11 USB & External HDD Write-Protection, Integrity & Shortcut-Virus Guard"
@@ -21,6 +21,7 @@ sha2 = "=0.10.8"
 serde = { version = "=1.0.203", features = ["derive"] }
 serde_json = "=1.0.120"
 qrcode = { version = "=0.14.1", default-features = false }
+symphonia = { version = "=0.5.4", default-features = false, features = ["mp3", "pcm", "wav", "isomp4", "aac", "ogg", "vorbis"] }
 
 [dependencies.windows-sys]
 version = "=0.52.0"

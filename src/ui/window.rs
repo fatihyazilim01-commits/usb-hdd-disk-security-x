@@ -1215,6 +1215,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
         ActionId::PickDevMusicFile => {
             if let Some(path) = music::pick_audio_file_dialog(state.hwnd) {
                 state.settings.dev_music_path = Some(path.clone());
+                state.settings.enable_ui_sounds = true;
                 let _ = save_settings(&state.settings);
                 state.music_user_paused = false;
                 music::stop_and_close();
@@ -3936,6 +3937,7 @@ fn render_tab_developer(
     );
 
     let bpm = music::active_track_bpm();
+    let live_viz = music::latest_visualizer_frame();
     canvas.draw_music_visualizer(
         mid_x as f32,
         (mus_y + scale(31, dpi)) as f32,
@@ -3944,6 +3946,7 @@ fn render_tab_developer(
         state.anim_time,
         bpm,
         playing,
+        Some(&live_viz),
     );
 }
 

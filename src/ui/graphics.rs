@@ -1051,6 +1051,7 @@ impl GpCanvas {
         anim_time: f32,
         bpm: f32,
         playing: bool,
+        live: Option<&crate::ui::music::LiveAudioViz>,
     ) {
         const COLS: usize = 28;
         const SCOPE_PTS: usize = 36;
@@ -1080,6 +1081,7 @@ impl GpCanvas {
             1.0,
         );
 
+        let use_live = playing && live.map(|l| l.has_signal).unwrap_or(false);
         let beat = anim_time * std::f32::consts::TAU * (bpm / 60.0);
         let slot = inner_w / COLS as f32;
         let col_w = (slot * 0.62).max(2.6);
@@ -1092,7 +1094,11 @@ impl GpCanvas {
             let fi = i as f32;
             let norm = fi / (COLS - 1) as f32;
             let bass_boost = 1.0 - (norm - 0.18).abs().min(1.0) * 0.25;
-            let level = if playing {
+            let level = if !playing {
+                0.10
+            } else if let (true, Some(l)) = (use_live, live) {
+                l.bands[i].clamp(0.10, 1.0)
+            } else {
                 let b1 = 0.5 + 0.5 * (beat * 1.0 + fi * 0.45).sin();
                 let b2 = 0.5 + 0.5 * (beat * 2.0 - fi * 0.85).cos();
                 let b3 = 0.5 + 0.5 * (beat * 0.5 + fi * 1.42).sin();
@@ -1100,8 +1106,6 @@ impl GpCanvas {
                 ((0.18 + 0.52 * (0.45 * b1 + 0.35 * b2 + 0.20 * b3) + 0.30 * kick_pump * (1.0 - norm * 0.65))
                     * bass_boost)
                     .clamp(0.12, 1.0)
-            } else {
-                0.10
             };
 
             let active_segs = if playing {
@@ -1145,9 +1149,13 @@ impl GpCanvas {
                 let u = p as f32 / (SCOPE_PTS - 1) as f32;
                 let px = inner_x + u * inner_w;
                 let env = (u * std::f32::consts::PI).sin();
-                let wave = (u * 14.0 + beat * 2.2).sin() * 0.62
-                    + (u * 29.0 - beat * 3.1).cos() * 0.38;
-                let py = mid_y + wave * env * (half_h * 0.56);
+                let wave = if let (true, Some(l)) = (use_live, live) {
+                    l.scope[p]
+                } else {
+                    (u * 14.0 + beat * 2.2).sin() * 0.62
+                        + (u * 29.0 - beat * 3.1).cos() * 0.38
+                };
+                let py = mid_y + wave * (0.35 + 0.65 * env) * (half_h * 0.68);
                 if p > 0 {
                     self.draw_line_round(prev_x, prev_y, px, py, glow_col, 3.0);
                     self.draw_line_round(prev_x, prev_y, px, py, core_col, 1.25);
