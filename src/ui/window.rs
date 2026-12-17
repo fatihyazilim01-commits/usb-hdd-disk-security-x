@@ -8,15 +8,15 @@ use crate::core::safety::{
     classify_protection_mode, collect_sibling_lockable_drives, select_preferred_drive_index,
 };
 use crate::core::types::{
-    BootMediaKind, DriveInfo, DriveScanResult, ExecutionScope, PartitionStyle, ProtectionMode,
-    ReleaseInfo, ThreatScanReport, UpdateCheckResult, VaccineStatus,
+    DriveInfo, DriveScanResult, ExecutionScope, PartitionStyle, ProtectionMode, ReleaseInfo,
+    ThreatScanReport, UpdateCheckResult, VaccineStatus,
 };
 use crate::core::updater::{
     check_latest_release, download_and_apply_update_with_progress, progress_ratio, UpdateProgress,
 };
 use crate::core::vaccine::{apply_autorun_vaccine, clean_drive_threats, scan_drive_threats};
 use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_warn};
-use crate::ui::graphics::{GdiplusGuard, GpCanvas};
+use crate::ui::graphics::{GdiplusGuard, GpCanvas, OrbVisualState};
 use crate::ui::theme::{self, scale, scalef};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -51,7 +51,17 @@ const DBT_DEVICEREMOVECOMPLETE_EVT: usize = 0x8004;
 const DBT_DEVNODES_CHANGED_EVT: usize = 0x0007;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Protect,
+    Disks,
+    Tools,
+    Logs,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActionId {
+    SwitchTab(NavTab),
     Refresh,
     PinSettings,
     CheckUpdates,
@@ -129,6 +139,7 @@ struct AppState {
     dpi: u32,
     client_w: i32,
     client_h: i32,
+    active_tab: NavTab,
     settings: AppSettings,
     scope: ExecutionScope,
     drives: Vec<DriveInfo>,
@@ -148,7 +159,7 @@ struct AppState {
 
 impl AppState {
     fn push_log(&mut self, tone: LogTone, msg: impl Into<String>) {
-        if self.logs.len() >= 10 {
+        if self.logs.len() >= 14 {
             self.logs.pop_front();
         }
         self.logs.push_back(LogEntry {
@@ -368,10 +379,15 @@ fn handle_action(state: &mut AppState, action: ActionId) {
     }
 
     match action {
+        ActionId::SwitchTab(tab) => {
+            state.active_tab = tab;
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
         ActionId::SelectDrive(idx) => {
             if idx < state.drives.len() {
                 state.selected_idx = idx;
                 state.user_selected_drive = true;
+                state.active_tab = NavTab::Protect;
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
             }
         }
@@ -524,9 +540,9 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let apply_acl = state.settings.enable_ntfs_acl_on_protect;
             state.busy = true;
             state.busy_label = if enable {
-                "Multiboot diskin tüm uygun bölümleri korunuyor...".to_string()
+                "Multiboot bölümler korumaya alınıyor...".to_string()
             } else {
-                "Multiboot diskin tüm bölümleri Bakım Moduna alınıyor...".to_string()
+                "Multiboot bölümler Bakım Moduna alınıyor...".to_string()
             };
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
@@ -618,7 +634,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             if drive.volume_is_read_only {
                 state.push_log(
                     LogTone::Warn,
-                    "Temizlik için önce Bakım Modunu (kilidi kaldır) açın.",
+                    "Temizlik için önce Bakım Modunu (korumayı durdur) açın.",
                 );
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 return;
@@ -661,7 +677,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 return;
             };
             if drive.volume_is_read_only {
-                state.push_log(LogTone::Warn, "Autorun aşısı için önce Bakım Modunu açın.");
+                state.push_log(LogTone::Warn, "Autorun aşısı için önce korumayı durdurun.");
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 return;
             }
@@ -703,7 +719,7 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                     state.push_log(
                         LogTone::Info,
                         format!(
-                            "Akıllı Mod ({drive_letter}:\\ — {kind_txt}): Yalnızca uygulamanın çalıştığı disk gösteriliyor."
+                            "Akıllı Mod ({drive_letter}:\\ — {kind_txt}): Yalnızca bu disk gösteriliyor."
                         ),
                     );
                 }
@@ -711,7 +727,7 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                     state.push_log(
                         LogTone::Info,
                         format!(
-                            "Windows Modu: {} adet harici USB / HDD bölümü algılandı.",
+                            "Windows Modu: {} harici USB / HDD bölümü hazır.",
                             state.drives.len()
                         ),
                     );
@@ -767,9 +783,9 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                 Ok(rep) => {
                     if rep.is_clean() {
                         let msg = if rep.legitimate_setup_autorun {
-                            format!("{letter}:\\ temiz (Resmi Windows Kurulum autorun.inf korundu).")
+                            format!("{letter}:\\ temiz (Windows Kurulum autorun.inf korundu).")
                         } else {
-                            format!("{letter}:\\ kök dizini temiz; kısayol virüsü bulunmadı.")
+                            format!("{letter}:\\ temiz; kısayol virüsü bulunmadı.")
                         };
                         state.push_log(LogTone::Success, msg);
                     } else {
@@ -819,7 +835,7 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                 Ok(VaccineStatus::SkippedWindowsSetup) => {
                     state.push_log(
                         LogTone::Info,
-                        "Windows Kurulum USB autorun.inf dosyası korunduğu için aşı atlandı.",
+                        "Windows Kurulum autorun.inf korunduğu için aşı atlandı.",
                     );
                 }
                 Err(e) => state.push_log(LogTone::Error, format!("Aşı hatası: {e}")),
@@ -843,19 +859,16 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                 Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
                     state.push_log(
                         LogTone::Warn,
-                        format!("Zorunlu güncelleme v{} başlatıldı...", rel.version),
+                        format!("Zorunlu güncelleme v{} başlatılıyor...", rel.version),
                     );
                     start_mandatory_update(state, rel);
                     return;
                 }
                 Err(e) => {
                     if silent_startup {
-                        state.push_log(
-                            LogTone::Info,
-                            "Çevrimdışı mod — yerel koruma kalkanı aktif.",
-                        );
+                        state.push_log(LogTone::Info, "Çevrimdışı mod — yerel koruma aktif.");
                     } else {
-                        state.push_log(LogTone::Warn, format!("Güncelleme kontrolü: {e}"));
+                        state.push_log(LogTone::Warn, format!("Güncelleme: {e}"));
                     }
                 }
             }
@@ -868,18 +881,23 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                         m.total = total;
                         m.stage_text = match total {
                             Some(t) if t > 0 => format!(
-                                "İndiriliyor: {} / {}",
+                                "Sürüm {} indiriliyor ({} / {})",
+                                m.release.version,
                                 format_bytes(downloaded),
                                 format_bytes(t)
                             ),
-                            _ => format!("İndiriliyor: {}", format_bytes(downloaded)),
+                            _ => format!(
+                                "Sürüm {} indiriliyor ({})",
+                                m.release.version,
+                                format_bytes(downloaded)
+                            ),
                         };
                     }
                     UpdateProgress::VerifyingHash => {
                         m.stage_text = "SHA-256 güvenlik imzası doğrulanıyor...".to_string();
                     }
                     UpdateProgress::Applying => {
-                        m.stage_text = "Uygulama güncelleniyor ve yeniden başlatılıyor...".to_string();
+                        m.stage_text = "Güncelleme uygulanıyor, yeniden başlatılıyor...".to_string();
                     }
                 }
             }
@@ -896,7 +914,7 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
     unsafe { InvalidateRect(state.hwnd, null(), 0) };
 }
 
-fn draw_button(
+fn draw_pill_btn(
     canvas: &GpCanvas,
     hitboxes: &mut Vec<HitBox>,
     hovered: Option<ActionId>,
@@ -908,97 +926,32 @@ fn draw_button(
     action: ActionId,
     bg_normal: u32,
     bg_hover: u32,
-    text_color: u32,
-    border_color: u32,
+    fg: u32,
+    border: u32,
     enabled: bool,
     font_px: f32,
     radius: f32,
 ) {
-    let is_hovered = enabled && hovered == Some(action);
-    let fill = if !enabled {
+    let is_hov = enabled && hovered == Some(action);
+    let bg = if !enabled {
         theme::BTN_DISABLED
-    } else if is_hovered {
+    } else if is_hov {
         bg_hover
     } else {
         bg_normal
     };
-    let txt_col = if enabled { text_color } else { theme::TEXT_MUTED };
-    canvas.fill_round_rect(x as f32, y as f32, w as f32, h as f32, radius, fill);
-    canvas.draw_round_rect(
-        x as f32,
-        y as f32,
-        w as f32,
-        h as f32,
-        radius,
-        if is_hovered { theme::BORDER_ACTIVE } else { border_color },
-        1.0,
-    );
-    canvas.draw_text_ellipsis(
-        label,
-        (x + 4) as f32,
-        y as f32,
-        (w - 8) as f32,
-        h as f32,
-        font_px,
-        true,
-        txt_col,
-        true,
-        true,
-    );
-    hitboxes.push(HitBox {
-        x,
-        y,
-        w,
-        h,
-        action,
-        enabled,
-    });
-}
-
-fn draw_gradient_cta(
-    canvas: &GpCanvas,
-    hitboxes: &mut Vec<HitBox>,
-    hovered: Option<ActionId>,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    label: &str,
-    action: ActionId,
-    top_normal: u32,
-    bot_normal: u32,
-    top_hover: u32,
-    bot_hover: u32,
-    enabled: bool,
-    font_px: f32,
-    radius: f32,
-) {
-    let is_hovered = enabled && hovered == Some(action);
-    if !enabled {
-        canvas.fill_round_rect(
-            x as f32,
-            y as f32,
-            w as f32,
-            h as f32,
-            radius,
-            theme::BTN_DISABLED,
-        );
+    let txt_c = if enabled { fg } else { theme::TEXT_MUTED };
+    canvas.fill_round_rect(x as f32, y as f32, w as f32, h as f32, radius, bg);
+    if border != 0 {
         canvas.draw_round_rect(
             x as f32,
             y as f32,
             w as f32,
             h as f32,
             radius,
-            theme::BORDER_SUBTLE,
+            if is_hov { theme::BORDER_ACTIVE } else { border },
             1.0,
         );
-    } else {
-        let (t, b) = if is_hovered {
-            (top_hover, bot_hover)
-        } else {
-            (top_normal, bot_normal)
-        };
-        canvas.fill_round_rect_gradient(x as f32, y as f32, w as f32, h as f32, radius, t, b);
     }
     canvas.draw_text_ellipsis(
         label,
@@ -1008,7 +961,7 @@ fn draw_gradient_cta(
         h as f32,
         font_px,
         true,
-        if enabled { theme::TEXT_DARK } else { theme::TEXT_MUTED },
+        txt_c,
         true,
         true,
     );
@@ -1036,7 +989,9 @@ fn draw_micro_pill(
     radius: f32,
 ) {
     canvas.fill_round_rect(x as f32, y as f32, w as f32, h as f32, radius, bg);
-    canvas.draw_round_rect(x as f32, y as f32, w as f32, h as f32, radius, border, 1.0);
+    if border != 0 {
+        canvas.draw_round_rect(x as f32, y as f32, w as f32, h as f32, radius, border, 1.0);
+    }
     canvas.draw_text_ellipsis(
         text,
         x as f32,
@@ -1051,23 +1006,1528 @@ fn draw_micro_pill(
     );
 }
 
+fn render_header_and_banner(
+    state: &mut AppState,
+    canvas: &GpCanvas,
+    w: i32,
+    pad: i32,
+) -> i32 {
+    let dpi = state.dpi;
+    let header_h = scale(62, dpi);
+    let icon_sz = scale(28, dpi);
+    let icon_y = scale(15, dpi);
+
+    canvas.draw_hicon(state.big_icon, pad, icon_y, icon_sz, icon_sz);
+
+    let tx = pad + icon_sz + scale(11, dpi);
+    canvas.draw_text_ellipsis(
+        "USB Security X",
+        tx as f32,
+        scale(11, dpi) as f32,
+        scale(128, dpi) as f32,
+        scale(22, dpi) as f32,
+        scalef(15.5, dpi),
+        true,
+        theme::TEXT_PRIMARY,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        &format!("v{APP_VERSION}"),
+        (tx + scale(126, dpi)) as f32,
+        scale(14, dpi) as f32,
+        scale(52, dpi) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        theme::TEXT_MUTED,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        "Tak. Kilitle. Güvende kal.",
+        tx as f32,
+        scale(34, dpi) as f32,
+        scale(185, dpi) as f32,
+        scale(17, dpi) as f32,
+        scalef(11.0, dpi),
+        false,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+
+    // Top-right status pill (`• Devre dışı` / `• Korumalı` / `• Beklemede` / `• Disk yok`)
+    let (pill_bg, pill_fg, pill_txt) = match state.selected_drive() {
+        Some(d) => match classify_protection_mode(d) {
+            ProtectionMode::ProtectedGptPortable | ProtectionMode::ProtectedMbrLocal => {
+                (theme::STATUS_ON_BG, theme::STATUS_ON_FG, "Korumalı")
+            }
+            ProtectionMode::ProtectedAclOnly | ProtectionMode::PendingRemount => {
+                (theme::STATUS_WAIT_BG, theme::STATUS_WAIT_FG, "Beklemede")
+            }
+            ProtectionMode::WritableMaintenance => {
+                (theme::STATUS_OFF_BG, theme::STATUS_OFF_FG, "Devre dışı")
+            }
+        },
+        None => (theme::BTN_SEC_BG, theme::TEXT_MUTED, "Disk yok"),
+    };
+
+    let pill_w = scale(98, dpi);
+    let pill_h = scale(26, dpi);
+    let pill_x = w - pad - pill_w;
+    let pill_y = scale(18, dpi);
+    canvas.fill_round_rect(
+        pill_x as f32,
+        pill_y as f32,
+        pill_w as f32,
+        pill_h as f32,
+        scalef(13.0, dpi),
+        pill_bg,
+    );
+    let dot_sz = scale(6, dpi);
+    canvas.fill_ellipse(
+        (pill_x + scale(11, dpi)) as f32,
+        (pill_y + (pill_h - dot_sz) / 2) as f32,
+        dot_sz as f32,
+        dot_sz as f32,
+        pill_fg,
+    );
+    canvas.draw_text_ellipsis(
+        pill_txt,
+        (pill_x + scale(21, dpi)) as f32,
+        pill_y as f32,
+        (pill_w - scale(27, dpi)) as f32,
+        pill_h as f32,
+        scalef(11.0, dpi),
+        true,
+        pill_fg,
+        false,
+        true,
+    );
+
+    // Top Contextual Banner (Shroudly-style cyan-bordered dark card)
+    let banner_y = header_h + scale(4, dpi);
+    let banner_h = scale(56, dpi);
+    let banner_w = w - pad * 2;
+    canvas.fill_round_rect(
+        pad as f32,
+        banner_y as f32,
+        banner_w as f32,
+        banner_h as f32,
+        scalef(11.0, dpi),
+        theme::BG_BANNER_CYAN,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        banner_y as f32,
+        banner_w as f32,
+        banner_h as f32,
+        scalef(11.0, dpi),
+        theme::BORDER_BANNER_CYAN,
+        1.1,
+    );
+
+    if let Some(m) = &state.mandatory_update {
+        let r_cx = (pad + scale(20, dpi)) as f32;
+        let r_cy = (banner_y + banner_h / 2) as f32;
+        canvas.draw_refresh_icon(r_cx, r_cy, scalef(7.5, dpi), theme::ACCENT_CYAN);
+        canvas.draw_text_ellipsis(
+            &format!("Sürüm {} zorunlu güncellemesi", m.release.version),
+            (pad + scale(38, dpi)) as f32,
+            (banner_y + scale(8, dpi)) as f32,
+            (banner_w - scale(52, dpi)) as f32,
+            scale(19, dpi) as f32,
+            scalef(12.0, dpi),
+            true,
+            theme::TEXT_PRIMARY,
+            false,
+            true,
+        );
+        canvas.draw_text_ellipsis(
+            &m.stage_text,
+            (pad + scale(38, dpi)) as f32,
+            (banner_y + scale(28, dpi)) as f32,
+            (banner_w - scale(52, dpi)) as f32,
+            scale(18, dpi) as f32,
+            scalef(11.0, dpi),
+            false,
+            theme::ACCENT_CYAN,
+            false,
+            true,
+        );
+    } else if let Some(d) = state.selected_drive().cloned() {
+        let not_busy = !state.busy;
+        let k_w = scale(48, dpi);
+        let k_h = scale(20, dpi);
+        let k_x = pad + scale(12, dpi);
+        let k_y = banner_y + (banner_h - k_h) / 2;
+        draw_micro_pill(
+            canvas,
+            k_x,
+            k_y,
+            k_w,
+            k_h,
+            d.media_kind.short_badge(),
+            theme::ACCENT_CYAN_SOFT,
+            theme::ACCENT_CYAN,
+            theme::BORDER_BANNER_CYAN,
+            scalef(9.5, dpi),
+            scalef(5.0, dpi),
+        );
+
+        let act_w = scale(84, dpi);
+        let act_h = scale(30, dpi);
+        let act_x = pad + banner_w - scale(12, dpi) - act_w;
+        let act_y = banner_y + (banner_h - act_h) / 2;
+
+        let mid_x = k_x + k_w + scale(10, dpi);
+        let mid_w = act_x - mid_x - scale(10, dpi);
+        let title = if d.hardware_model.is_empty() {
+            format!("{}:\\  {}", d.letter, d.label)
+        } else {
+            format!("{}:\\  {} ({})", d.letter, d.label, d.hardware_model)
+        };
+        let multi = if d.is_multiboot_disk {
+            format!(" • {} Bölüm", d.disk_partition_count)
+        } else {
+            String::new()
+        };
+        let sub = format!(
+            "{} • {} • {}{}",
+            d.partition_style.display_name(),
+            d.filesystem,
+            format_bytes(d.total_bytes),
+            multi
+        );
+
+        canvas.draw_text_ellipsis(
+            &title,
+            mid_x as f32,
+            (banner_y + scale(10, dpi)) as f32,
+            mid_w as f32,
+            scale(19, dpi) as f32,
+            scalef(12.0, dpi),
+            true,
+            theme::TEXT_PRIMARY,
+            false,
+            true,
+        );
+        canvas.draw_text_ellipsis(
+            &sub,
+            mid_x as f32,
+            (banner_y + scale(30, dpi)) as f32,
+            mid_w as f32,
+            scale(17, dpi) as f32,
+            scalef(10.5, dpi),
+            false,
+            theme::TEXT_SECONDARY,
+            false,
+            true,
+        );
+
+        let (btn_lbl, btn_act) = if matches!(state.scope, ExecutionScope::SystemPcAllDrives)
+            && state.drives.len() >= 2
+        {
+            ("Değiştir", ActionId::SwitchTab(NavTab::Disks))
+        } else {
+            ("Yenile", ActionId::Refresh)
+        };
+        draw_pill_btn(
+            canvas,
+            &mut state.hitboxes,
+            state.hovered_action,
+            act_x,
+            act_y,
+            act_w,
+            act_h,
+            btn_lbl,
+            btn_act,
+            theme::CTA_SKY,
+            theme::CTA_SKY_HOVER,
+            theme::TEXT_DARK,
+            0,
+            not_busy,
+            scalef(11.5, dpi),
+            scalef(7.0, dpi),
+        );
+    } else {
+        let r_cx = (pad + scale(20, dpi)) as f32;
+        let r_cy = (banner_y + banner_h / 2) as f32;
+        canvas.draw_refresh_icon(r_cx, r_cy, scalef(7.5, dpi), theme::ACCENT_CYAN);
+        let act_w = scale(84, dpi);
+        let act_h = scale(30, dpi);
+        let act_x = pad + banner_w - scale(12, dpi) - act_w;
+        let act_y = banner_y + (banner_h - act_h) / 2;
+
+        canvas.draw_text_ellipsis(
+            "USB veya Harici HDD Bekleniyor",
+            (pad + scale(38, dpi)) as f32,
+            (banner_y + scale(10, dpi)) as f32,
+            (act_x - pad - scale(46, dpi)) as f32,
+            scale(19, dpi) as f32,
+            scalef(12.0, dpi),
+            true,
+            theme::TEXT_PRIMARY,
+            false,
+            true,
+        );
+        canvas.draw_text_ellipsis(
+            "Takıldığında otomatik olarak algılanır",
+            (pad + scale(38, dpi)) as f32,
+            (banner_y + scale(30, dpi)) as f32,
+            (act_x - pad - scale(46, dpi)) as f32,
+            scale(17, dpi) as f32,
+            scalef(10.5, dpi),
+            false,
+            theme::TEXT_SECONDARY,
+            false,
+            true,
+        );
+        draw_pill_btn(
+            canvas,
+            &mut state.hitboxes,
+            state.hovered_action,
+            act_x,
+            act_y,
+            act_w,
+            act_h,
+            "Yenile",
+            ActionId::Refresh,
+            theme::CTA_SKY,
+            theme::CTA_SKY_HOVER,
+            theme::TEXT_DARK,
+            0,
+            !state.busy,
+            scalef(11.5, dpi),
+            scalef(7.0, dpi),
+        );
+    }
+
+    banner_y + banner_h
+}
+
+fn render_tab_protect(
+    state: &mut AppState,
+    canvas: &GpCanvas,
+    w: i32,
+    top: i32,
+    bottom: i32,
+    pad: i32,
+) {
+    let dpi = state.dpi;
+    let body_h = (bottom - top).max(scale(320, dpi));
+    let cx = w as f32 * 0.5;
+    let orb_r = scalef(70.0, dpi).min(body_h as f32 * 0.18);
+    let orb_cy = top as f32 + body_h as f32 * 0.30;
+
+    let not_busy = !state.busy && state.mandatory_update.is_none();
+
+    if let Some(d) = state.selected_drive().cloned() {
+        let mode = classify_protection_mode(&d);
+        let siblings = collect_sibling_lockable_drives(&state.drives, &d);
+        let has_multi = siblings.len() >= 2;
+
+        let (orb_state, headline, subtitle) = match mode {
+            ProtectionMode::ProtectedGptPortable => (
+                OrbVisualState::Protected,
+                "Korunuyor",
+                format!(
+                    "Defender ve virüsler dosya silemez • {}",
+                    d.media_kind.display_name()
+                ),
+            ),
+            ProtectionMode::ProtectedMbrLocal => (
+                OrbVisualState::Protected,
+                "Korunuyor",
+                format!(
+                    "Bu bilgisayarda salt-okunur kilit aktif • {}",
+                    d.media_kind.display_name()
+                ),
+            ),
+            ProtectionMode::ProtectedAclOnly => (
+                OrbVisualState::Pending,
+                "Kısmi Koruma",
+                "Tam Defender engeli için salt-okunur kilidi başlatın".to_string(),
+            ),
+            ProtectionMode::PendingRemount => (
+                OrbVisualState::Pending,
+                "Çıkarıp Takın",
+                "Kilit yazıldı • Yeniden bağlandığında aktifleşecek".to_string(),
+            ),
+            ProtectionMode::WritableMaintenance => (
+                OrbVisualState::Unprotected,
+                "Korunmuyor",
+                "Disk yazılabilir • Virüs ve silmeye açık".to_string(),
+            ),
+        };
+
+        canvas.draw_hero_orb(cx, orb_cy, orb_r, orb_state);
+
+        let title_y = orb_cy + orb_r + scale(22, dpi) as f32;
+        canvas.draw_text_ellipsis(
+            headline,
+            pad as f32,
+            title_y,
+            (w - pad * 2) as f32,
+            scale(34, dpi) as f32,
+            scalef(25.0, dpi),
+            true,
+            theme::TEXT_PRIMARY,
+            true,
+            true,
+        );
+
+        let sub_y = title_y + scale(36, dpi) as f32;
+        canvas.draw_text_ellipsis(
+            &subtitle,
+            pad as f32,
+            sub_y,
+            (w - pad * 2) as f32,
+            scale(20, dpi) as f32,
+            scalef(12.5, dpi),
+            false,
+            theme::TEXT_SECONDARY,
+            true,
+            true,
+        );
+
+        // Primary Signature Pill CTA Button (`Korumayı başlat` / `Korumayı durdur`)
+        let btn_w = scale(314, dpi).min(w - pad * 2);
+        let btn_h = scale(48, dpi);
+        let btn_x = (w - btn_w) / 2;
+        let btn_y = (sub_y + scale(34, dpi) as f32) as i32;
+
+        let (cta_action, cta_label, cta_top, cta_bot, cta_hov_top, cta_hov_bot, cta_fg, cta_enabled) =
+            if has_multi {
+                let any_unlocked = siblings
+                    .iter()
+                    .any(|s| !classify_protection_mode(s).is_protected());
+                if any_unlocked {
+                    (
+                        ActionId::ToggleWholeDiskProtect,
+                        format!("Tüm Diski Koru ({} Bölüm)", siblings.len()),
+                        theme::GRAD_CYAN_TOP,
+                        theme::GRAD_CYAN_BOT,
+                        theme::GRAD_CYAN_HOVER_TOP,
+                        theme::GRAD_CYAN_HOVER_BOT,
+                        theme::TEXT_DARK,
+                        not_busy,
+                    )
+                } else {
+                    (
+                        ActionId::ToggleWholeDiskProtect,
+                        format!("Korumayı durdur ({} Bölüm)", siblings.len()),
+                        theme::GRAD_AMBER_TOP,
+                        theme::GRAD_AMBER_BOT,
+                        theme::GRAD_AMBER_HOVER_TOP,
+                        theme::GRAD_AMBER_HOVER_BOT,
+                        theme::TEXT_DARK,
+                        not_busy,
+                    )
+                }
+            } else if mode.is_protected() {
+                (
+                    ActionId::ToggleProtect,
+                    "Korumayı durdur".to_string(),
+                    theme::GRAD_AMBER_TOP,
+                    theme::GRAD_AMBER_BOT,
+                    theme::GRAD_AMBER_HOVER_TOP,
+                    theme::GRAD_AMBER_HOVER_BOT,
+                    theme::TEXT_DARK,
+                    not_busy && !d.is_efi_or_reserved,
+                )
+            } else {
+                (
+                    ActionId::ToggleProtect,
+                    "Korumayı başlat".to_string(),
+                    theme::GRAD_CYAN_TOP,
+                    theme::GRAD_CYAN_BOT,
+                    theme::GRAD_CYAN_HOVER_TOP,
+                    theme::GRAD_CYAN_HOVER_BOT,
+                    theme::TEXT_DARK,
+                    not_busy && !d.is_efi_or_reserved,
+                )
+            };
+
+        let is_hov = cta_enabled && state.hovered_action == Some(cta_action);
+        if cta_enabled {
+            let (t, b) = if is_hov {
+                (cta_hov_top, cta_hov_bot)
+            } else {
+                (cta_top, cta_bot)
+            };
+            canvas.fill_round_rect_gradient(
+                btn_x as f32,
+                btn_y as f32,
+                btn_w as f32,
+                btn_h as f32,
+                scalef(12.0, dpi),
+                t,
+                b,
+            );
+        } else {
+            canvas.fill_round_rect(
+                btn_x as f32,
+                btn_y as f32,
+                btn_w as f32,
+                btn_h as f32,
+                scalef(12.0, dpi),
+                theme::BTN_DISABLED,
+            );
+        }
+
+        let txt_col = if cta_enabled { cta_fg } else { theme::TEXT_MUTED };
+        let p_rad = scalef(7.0, dpi);
+        let approx_text_offset = scale(72, dpi);
+        let p_cx = (btn_x + btn_w / 2 - approx_text_offset) as f32;
+        let p_cy = (btn_y + btn_h / 2) as f32;
+        canvas.draw_power_icon(p_cx, p_cy, p_rad, txt_col, scalef(2.0, dpi));
+        canvas.draw_text_ellipsis(
+            &cta_label,
+            (btn_x + scale(20, dpi)) as f32,
+            btn_y as f32,
+            (btn_w - scale(26, dpi)) as f32,
+            btn_h as f32,
+            scalef(14.5, dpi),
+            true,
+            txt_col,
+            true,
+            true,
+        );
+        state.hitboxes.push(HitBox {
+            x: btn_x,
+            y: btn_y,
+            w: btn_w,
+            h: btn_h,
+            action: cta_action,
+            enabled: cta_enabled,
+        });
+
+        // Secondary subtle centered link below CTA (mirrors `Shroudly'yi destekle`)
+        let link_y = btn_y + btn_h + scale(14, dpi);
+        let link_w = scale(260, dpi);
+        let link_x = (w - link_w) / 2;
+        let link_h = scale(24, dpi);
+        let (sec_label, sec_action, sec_enabled) = if has_multi && d.partition_style == PartitionStyle::Gpt {
+            let lbl = if mode.is_protected() {
+                format!("Sadece {}:\\ bölümünü aç", d.letter)
+            } else {
+                format!("Sadece {}:\\ bölümünü kilitle", d.letter)
+            };
+            (lbl, ActionId::ToggleProtect, not_busy && !d.is_efi_or_reserved)
+        } else {
+            (
+                "⚡  Hızlı tehdit ve kısayol taraması".to_string(),
+                ActionId::ScanThreats,
+                not_busy,
+            )
+        };
+        let sec_hov = sec_enabled && state.hovered_action == Some(sec_action);
+        canvas.draw_text_ellipsis(
+            &sec_label,
+            link_x as f32,
+            link_y as f32,
+            link_w as f32,
+            link_h as f32,
+            scalef(12.0, dpi),
+            false,
+            if sec_hov {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_SECONDARY
+            },
+            true,
+            true,
+        );
+        state.hitboxes.push(HitBox {
+            x: link_x,
+            y: link_y,
+            w: link_w,
+            h: link_h,
+            action: sec_action,
+            enabled: sec_enabled,
+        });
+    } else {
+        canvas.draw_hero_orb(cx, orb_cy, orb_r, OrbVisualState::Empty);
+        let title_y = orb_cy + orb_r + scale(22, dpi) as f32;
+        canvas.draw_text_ellipsis(
+            "Disk Takılı Değil",
+            pad as f32,
+            title_y,
+            (w - pad * 2) as f32,
+            scale(34, dpi) as f32,
+            scalef(23.0, dpi),
+            true,
+            theme::TEXT_PRIMARY,
+            true,
+            true,
+        );
+        canvas.draw_text_ellipsis(
+            "Korumak istediğiniz USB bellek veya harici HDD'yi takın",
+            pad as f32,
+            title_y + scale(36, dpi) as f32,
+            (w - pad * 2) as f32,
+            scale(22, dpi) as f32,
+            scalef(12.0, dpi),
+            false,
+            theme::TEXT_SECONDARY,
+            true,
+            true,
+        );
+    }
+
+    // Subtle 1-line inline toast just above the bottom nav
+    let toast_y = bottom - scale(26, dpi);
+    if state.busy {
+        canvas.draw_text_ellipsis(
+            &state.busy_label,
+            pad as f32,
+            toast_y as f32,
+            (w - pad * 2) as f32,
+            scale(20, dpi) as f32,
+            scalef(11.0, dpi),
+            false,
+            theme::ACCENT_CYAN,
+            true,
+            true,
+        );
+    } else if let Some(last) = state.logs.back() {
+        let col = match last.tone {
+            LogTone::Info => theme::TEXT_MUTED,
+            LogTone::Success => theme::SUCCESS_GREEN,
+            LogTone::Warn => theme::WARN_AMBER,
+            LogTone::Error => theme::DANGER_RED,
+        };
+        canvas.draw_text_ellipsis(
+            &last.text,
+            pad as f32,
+            toast_y as f32,
+            (w - pad * 2) as f32,
+            scale(20, dpi) as f32,
+            scalef(10.5, dpi),
+            false,
+            col,
+            true,
+            true,
+        );
+    }
+}
+
+fn render_tab_disks(
+    state: &mut AppState,
+    canvas: &GpCanvas,
+    w: i32,
+    top: i32,
+    bottom: i32,
+    pad: i32,
+) {
+    let dpi = state.dpi;
+    let hdr_y = top + scale(10, dpi);
+    let hdr_txt = match state.scope {
+        ExecutionScope::ScopedToHostDisk { drive_letter } => {
+            format!("BU DİSK ({drive_letter}:\\)")
+        }
+        ExecutionScope::SystemPcAllDrives => {
+            format!("HARİCİ USB & HDD ({})", state.drives.len())
+        }
+    };
+    canvas.draw_text_ellipsis(
+        &hdr_txt,
+        pad as f32,
+        hdr_y as f32,
+        (w - pad * 2 - scale(90, dpi)) as f32,
+        scale(24, dpi) as f32,
+        scalef(11.5, dpi),
+        true,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+    draw_pill_btn(
+        canvas,
+        &mut state.hitboxes,
+        state.hovered_action,
+        w - pad - scale(76, dpi),
+        hdr_y,
+        scale(76, dpi),
+        scale(24, dpi),
+        "Yenile",
+        ActionId::Refresh,
+        theme::BTN_SEC_BG,
+        theme::BTN_SEC_HOVER,
+        theme::TEXT_PRIMARY,
+        theme::BORDER_CARD,
+        !state.busy,
+        scalef(11.0, dpi),
+        scalef(6.0, dpi),
+    );
+
+    let list_y = hdr_y + scale(32, dpi);
+    let card_w = w - pad * 2;
+    let card_h = scale(72, dpi);
+    let gap = scale(9, dpi);
+
+    if state.drives.is_empty() {
+        canvas.fill_round_rect(
+            pad as f32,
+            list_y as f32,
+            card_w as f32,
+            scale(96, dpi) as f32,
+            scalef(10.0, dpi),
+            theme::BG_CARD,
+        );
+        canvas.draw_text(
+            "Takılı harici USB veya HDD bulunamadı.",
+            pad as f32,
+            list_y as f32,
+            card_w as f32,
+            scale(96, dpi) as f32,
+            scalef(12.5, dpi),
+            false,
+            theme::TEXT_MUTED,
+            true,
+            true,
+        );
+        return;
+    }
+
+    let reserve_map = state
+        .selected_drive()
+        .map(|d| d.disk_partitions.len() >= 2)
+        .unwrap_or(false);
+    let list_limit = if reserve_map {
+        bottom - scale(66, dpi)
+    } else {
+        bottom - scale(8, dpi)
+    };
+
+    let start = state.scroll_offset.min(state.drives.len().saturating_sub(1));
+    for (vis_idx, idx) in (start..state.drives.len()).enumerate() {
+        let d = &state.drives[idx];
+        let cy = list_y + (vis_idx as i32) * (card_h + gap);
+        if cy + card_h > list_limit {
+            break;
+        }
+        let selected = idx == state.selected_idx;
+        let hovered = state.hovered_action == Some(ActionId::SelectDrive(idx));
+        let bg = if selected {
+            theme::BG_CARD_SELECTED
+        } else if hovered {
+            theme::BG_CARD_HOVER
+        } else {
+            theme::BG_CARD
+        };
+        let border = if selected {
+            theme::BORDER_ACTIVE
+        } else {
+            theme::BORDER_SUBTLE
+        };
+
+        canvas.fill_round_rect(
+            pad as f32,
+            cy as f32,
+            card_w as f32,
+            card_h as f32,
+            scalef(10.0, dpi),
+            bg,
+        );
+        canvas.draw_round_rect(
+            pad as f32,
+            cy as f32,
+            card_w as f32,
+            card_h as f32,
+            scalef(10.0, dpi),
+            border,
+            if selected { 1.3 } else { 1.0 },
+        );
+
+        let mode = classify_protection_mode(d);
+        let (st_bg, st_fg, st_txt) = match mode {
+            ProtectionMode::ProtectedGptPortable | ProtectionMode::ProtectedMbrLocal => {
+                (theme::STATUS_ON_BG, theme::STATUS_ON_FG, "Korumalı")
+            }
+            ProtectionMode::ProtectedAclOnly | ProtectionMode::PendingRemount => {
+                (theme::STATUS_WAIT_BG, theme::STATUS_WAIT_FG, "Beklemede")
+            }
+            ProtectionMode::WritableMaintenance => {
+                (theme::STATUS_OFF_BG, theme::STATUS_OFF_FG, "Devre dışı")
+            }
+        };
+
+        let inner = scale(12, dpi);
+        let st_w = scale(76, dpi);
+        let st_h = scale(20, dpi);
+        draw_micro_pill(
+            canvas,
+            pad + card_w - inner - st_w,
+            cy + scale(10, dpi),
+            st_w,
+            st_h,
+            st_txt,
+            st_bg,
+            st_fg,
+            0,
+            scalef(10.0, dpi),
+            scalef(10.0, dpi),
+        );
+
+        let title = if d.hardware_model.is_empty() {
+            format!("{}:\\  {}", d.letter, d.label)
+        } else {
+            format!("{}:\\  {} • {}", d.letter, d.label, d.hardware_model)
+        };
+        canvas.draw_text_ellipsis(
+            &title,
+            (pad + inner) as f32,
+            (cy + scale(9, dpi)) as f32,
+            (card_w - inner * 2 - st_w - scale(8, dpi)) as f32,
+            scale(20, dpi) as f32,
+            scalef(12.5, dpi),
+            true,
+            theme::TEXT_PRIMARY,
+            false,
+            true,
+        );
+
+        let multi = if d.is_multiboot_disk { " • MULTİ" } else { "" };
+        let sub = format!(
+            "{}{multi} • {} • {} • {}",
+            d.media_kind.short_badge(),
+            d.partition_style.display_name(),
+            d.filesystem,
+            format_bytes(d.total_bytes)
+        );
+        canvas.draw_text_ellipsis(
+            &sub,
+            (pad + inner) as f32,
+            (cy + scale(32, dpi)) as f32,
+            (card_w - inner * 2) as f32,
+            scale(18, dpi) as f32,
+            scalef(11.0, dpi),
+            false,
+            theme::TEXT_SECONDARY,
+            false,
+            true,
+        );
+
+        let bar_y = cy + scale(56, dpi);
+        let bar_w = card_w - inner * 2;
+        let bar_h = scale(5, dpi);
+        canvas.fill_round_rect(
+            (pad + inner) as f32,
+            bar_y as f32,
+            bar_w as f32,
+            bar_h as f32,
+            scalef(2.5, dpi),
+            theme::BORDER_SUBTLE,
+        );
+        if d.total_bytes > 0 {
+            let ratio = (d.used_bytes() as f64 / d.total_bytes as f64).clamp(0.03, 1.0);
+            canvas.fill_round_rect(
+                (pad + inner) as f32,
+                bar_y as f32,
+                (bar_w as f64 * ratio) as f32,
+                bar_h as f32,
+                scalef(2.5, dpi),
+                theme::CTA_SKY,
+            );
+        }
+
+        state.hitboxes.push(HitBox {
+            x: pad,
+            y: cy,
+            w: card_w,
+            h: card_h,
+            action: ActionId::SelectDrive(idx),
+            enabled: true,
+        });
+    }
+
+    if let Some(sel) = state.selected_drive() {
+        if sel.disk_partitions.len() >= 2 {
+            let map_y = bottom - scale(56, dpi);
+            canvas.draw_text_ellipsis(
+                "SEÇİLİ DİSK BÖLÜM HARİTASI",
+                pad as f32,
+                map_y as f32,
+                card_w as f32,
+                scale(16, dpi) as f32,
+                scalef(9.5, dpi),
+                true,
+                theme::TEXT_MUTED,
+                false,
+                true,
+            );
+            let mut px = pad;
+            let py = map_y + scale(20, dpi);
+            let ph = scale(22, dpi);
+            for p in &sel.disk_partitions {
+                let who = match p.drive_letter {
+                    Some(l) => format!("{l}:\\"),
+                    None => "Gizli".to_string(),
+                };
+                let role = if p.is_efi_or_boot_helper {
+                    "EFI ✓".to_string()
+                } else {
+                    p.filesystem.clone().unwrap_or_else(|| "Bölüm".to_string())
+                };
+                let chip = format!("{}: {} {}", p.partition_number, who, role);
+                let cw = scale(92, dpi).min(pad + card_w - px);
+                if cw < scale(56, dpi) {
+                    break;
+                }
+                let is_curr = p.drive_letter == Some(sel.letter);
+                draw_micro_pill(
+                    canvas,
+                    px,
+                    py,
+                    cw,
+                    ph,
+                    &chip,
+                    if is_curr { theme::ACCENT_CYAN_SOFT } else { theme::BG_CARD },
+                    if p.is_efi_or_boot_helper {
+                        theme::SUCCESS_GREEN
+                    } else if is_curr {
+                        theme::ACCENT_CYAN
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                    if is_curr { theme::BORDER_ACTIVE } else { theme::BORDER_SUBTLE },
+                    scalef(9.5, dpi),
+                    scalef(6.0, dpi),
+                );
+                px += cw + scale(6, dpi);
+            }
+        }
+    }
+}
+
+fn render_tab_tools(
+    state: &mut AppState,
+    canvas: &GpCanvas,
+    w: i32,
+    top: i32,
+    _bottom: i32,
+    pad: i32,
+) {
+    let dpi = state.dpi;
+    let hdr_y = top + scale(10, dpi);
+    let sel = state.selected_drive().cloned();
+    let hdr_txt = match &sel {
+        Some(d) => format!("BÜTÜNLÜK & VİRÜS ARAÇLARI ({}:\\)", d.letter),
+        None => "BÜTÜNLÜK & VİRÜS ARAÇLARI".to_string(),
+    };
+    canvas.draw_text_ellipsis(
+        &hdr_txt,
+        pad as f32,
+        hdr_y as f32,
+        (w - pad * 2) as f32,
+        scale(22, dpi) as f32,
+        scalef(11.5, dpi),
+        true,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+
+    let not_busy = !state.busy && sel.is_some();
+    let writable = sel.as_ref().map(|d| !d.volume_is_read_only).unwrap_or(false);
+    let has_manifest = sel.as_ref().map(|d| d.has_manifest).unwrap_or(false);
+    let has_vaccine = sel.as_ref().map(|d| d.has_autorun_vaccine).unwrap_or(false);
+
+    let items: [(&str, &str, &str, ActionId, bool); 5] = [
+        (
+            "BLAKE3 İmza Oluştur",
+            "Program dosyalarının temiz durum özetini alır",
+            if has_manifest { "Güncelle" } else { "İmza Al" },
+            ActionId::SnapshotManifest,
+            not_busy,
+        ),
+        (
+            "Bütünlüğü Doğrula",
+            "Değişen, eklenen veya silinen dosyaları yakalar",
+            "Doğrula",
+            ActionId::VerifyManifest,
+            not_busy && has_manifest,
+        ),
+        (
+            "Kısayol & Autorun Tara",
+            "Gizli klasörleri ve zararlı .lnk/.vbs dosyalarını tarar",
+            "Tara",
+            ActionId::ScanThreats,
+            not_busy,
+        ),
+        (
+            "Karantina ve Temizlik",
+            "Gizlenen klasörleri açar, şüphelileri karantinaya alır",
+            "Temizle",
+            ActionId::CleanThreats,
+            not_busy && writable,
+        ),
+        (
+            "Autorun.inf Aşısı",
+            "Klasik USB solucanlarının kök dizine tutunmasını önler",
+            if has_vaccine { "Aktif ✓" } else { "Uygula" },
+            ActionId::ApplyVaccine,
+            not_busy && writable,
+        ),
+    ];
+
+    let card_w = w - pad * 2;
+    let card_h = scale(62, dpi);
+    let gap = scale(9, dpi);
+    let start_y = hdr_y + scale(30, dpi);
+
+    for (i, (title, desc, btn_lbl, action, enabled)) in items.iter().enumerate() {
+        let cy = start_y + (i as i32) * (card_h + gap);
+        canvas.fill_round_rect(
+            pad as f32,
+            cy as f32,
+            card_w as f32,
+            card_h as f32,
+            scalef(10.0, dpi),
+            theme::BG_CARD,
+        );
+        canvas.draw_round_rect(
+            pad as f32,
+            cy as f32,
+            card_w as f32,
+            card_h as f32,
+            scalef(10.0, dpi),
+            theme::BORDER_SUBTLE,
+            1.0,
+        );
+
+        let btn_w = scale(88, dpi);
+        let btn_h = scale(30, dpi);
+        let btn_x = pad + card_w - scale(12, dpi) - btn_w;
+        let btn_y = cy + (card_h - btn_h) / 2;
+        let text_w = btn_x - (pad + scale(14, dpi)) - scale(10, dpi);
+
+        canvas.draw_text_ellipsis(
+            title,
+            (pad + scale(14, dpi)) as f32,
+            (cy + scale(11, dpi)) as f32,
+            text_w as f32,
+            scale(20, dpi) as f32,
+            scalef(12.5, dpi),
+            true,
+            theme::TEXT_PRIMARY,
+            false,
+            true,
+        );
+        canvas.draw_text_ellipsis(
+            desc,
+            (pad + scale(14, dpi)) as f32,
+            (cy + scale(33, dpi)) as f32,
+            text_w as f32,
+            scale(18, dpi) as f32,
+            scalef(10.5, dpi),
+            false,
+            theme::TEXT_SECONDARY,
+            false,
+            true,
+        );
+
+        draw_pill_btn(
+            canvas,
+            &mut state.hitboxes,
+            state.hovered_action,
+            btn_x,
+            btn_y,
+            btn_w,
+            btn_h,
+            btn_lbl,
+            *action,
+            theme::BTN_SEC_BG,
+            theme::BTN_SEC_HOVER,
+            if *action == ActionId::ApplyVaccine && has_vaccine {
+                theme::SUCCESS_GREEN
+            } else {
+                theme::TEXT_PRIMARY
+            },
+            theme::BORDER_CARD,
+            *enabled,
+            scalef(11.0, dpi),
+            scalef(7.0, dpi),
+        );
+    }
+}
+
+fn render_tab_logs(
+    state: &AppState,
+    canvas: &GpCanvas,
+    w: i32,
+    top: i32,
+    bottom: i32,
+    pad: i32,
+) {
+    let dpi = state.dpi;
+    let hdr_y = top + scale(10, dpi);
+    canvas.draw_text_ellipsis(
+        "İŞLEM KAYITLARI",
+        pad as f32,
+        hdr_y as f32,
+        (w - pad * 2) as f32,
+        scale(22, dpi) as f32,
+        scalef(11.5, dpi),
+        true,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+
+    let panel_y = hdr_y + scale(30, dpi);
+    let panel_w = w - pad * 2;
+    let panel_h = (bottom - panel_y - scale(10, dpi)).max(scale(200, dpi));
+    canvas.fill_round_rect(
+        pad as f32,
+        panel_y as f32,
+        panel_w as f32,
+        panel_h as f32,
+        scalef(11.0, dpi),
+        theme::BG_CARD,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        panel_y as f32,
+        panel_w as f32,
+        panel_h as f32,
+        scalef(11.0, dpi),
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+
+    let row_h = scale(28, dpi);
+    let inner_pad = scale(14, dpi);
+    let dot_sz = scale(7, dpi);
+    let max_rows = ((panel_h - scale(20, dpi)) / row_h).max(1) as usize;
+    let entries: Vec<&LogEntry> = state.logs.iter().rev().take(max_rows).collect();
+
+    for (i, entry) in entries.into_iter().rev().enumerate() {
+        let ry = panel_y + scale(12, dpi) + (i as i32) * row_h;
+        let col = match entry.tone {
+            LogTone::Info => theme::ACCENT_CYAN,
+            LogTone::Success => theme::SUCCESS_GREEN,
+            LogTone::Warn => theme::WARN_AMBER,
+            LogTone::Error => theme::DANGER_RED,
+        };
+        canvas.fill_ellipse(
+            (pad + inner_pad) as f32,
+            (ry + (row_h - dot_sz) / 2) as f32,
+            dot_sz as f32,
+            dot_sz as f32,
+            col,
+        );
+        canvas.draw_text_ellipsis(
+            &entry.text,
+            (pad + inner_pad + dot_sz + scale(10, dpi)) as f32,
+            ry as f32,
+            (panel_w - inner_pad * 2 - dot_sz - scale(10, dpi)) as f32,
+            row_h as f32,
+            scalef(11.5, dpi),
+            false,
+            theme::TEXT_PRIMARY,
+            false,
+            true,
+        );
+    }
+}
+
+fn render_tab_settings(
+    state: &mut AppState,
+    canvas: &GpCanvas,
+    w: i32,
+    top: i32,
+    _bottom: i32,
+    pad: i32,
+) {
+    let dpi = state.dpi;
+    let hdr_y = top + scale(10, dpi);
+    canvas.draw_text_ellipsis(
+        "AYARLAR & GÜVENLİK",
+        pad as f32,
+        hdr_y as f32,
+        (w - pad * 2) as f32,
+        scale(22, dpi) as f32,
+        scalef(11.5, dpi),
+        true,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+
+    let card_w = w - pad * 2;
+    let card_h = scale(68, dpi);
+    let gap = scale(10, dpi);
+    let mut cy = hdr_y + scale(30, dpi);
+
+    // Card 1: NTFS ACL toggle switch
+    canvas.fill_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BG_CARD,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    let sw_w = scale(38, dpi);
+    let sw_h = scale(20, dpi);
+    let sw_x = pad + card_w - scale(14, dpi) - sw_w;
+    let sw_y = cy + (card_h - sw_h) / 2;
+    canvas.draw_text_ellipsis(
+        "NTFS Ek İzin Kilidi (ACL)",
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(13, dpi)) as f32,
+        (sw_x - pad - scale(24, dpi)) as f32,
+        scale(20, dpi) as f32,
+        scalef(12.5, dpi),
+        true,
+        theme::TEXT_PRIMARY,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        "NTFS bölümlerde kök dizin yazma/silme ACL kilidi uygular",
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(36, dpi)) as f32,
+        (sw_x - pad - scale(24, dpi)) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+    canvas.draw_toggle_switch(
+        sw_x as f32,
+        sw_y as f32,
+        sw_w as f32,
+        sw_h as f32,
+        state.settings.enable_ntfs_acl_on_protect,
+        !state.busy,
+    );
+    state.hitboxes.push(HitBox {
+        x: pad,
+        y: cy,
+        w: card_w,
+        h: card_h,
+        action: ActionId::ToggleNtfsAcl,
+        enabled: !state.busy,
+    });
+
+    // Card 2: PIN Protection
+    cy += card_h + gap;
+    canvas.fill_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BG_CARD,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    let btn_w = scale(94, dpi);
+    let btn_h = scale(30, dpi);
+    let btn_x = pad + card_w - scale(14, dpi) - btn_w;
+    let btn_y = cy + (card_h - btn_h) / 2;
+    canvas.draw_text_ellipsis(
+        if state.settings.has_pin() {
+            "Yönetici PIN Kilidi (Aktif)"
+        } else {
+            "Yönetici PIN Kilidi"
+        },
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(13, dpi)) as f32,
+        (btn_x - pad - scale(24, dpi)) as f32,
+        scale(20, dpi) as f32,
+        scalef(12.5, dpi),
+        true,
+        theme::TEXT_PRIMARY,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        "Korumayı durdururken yönetici PIN doğrulaması ister",
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(36, dpi)) as f32,
+        (btn_x - pad - scale(24, dpi)) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+    draw_pill_btn(
+        canvas,
+        &mut state.hitboxes,
+        state.hovered_action,
+        btn_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        if state.settings.has_pin() { "Yönet" } else { "PIN Ekle" },
+        ActionId::PinSettings,
+        theme::BTN_SEC_BG,
+        theme::BTN_SEC_HOVER,
+        if state.settings.has_pin() {
+            theme::ACCENT_CYAN
+        } else {
+            theme::TEXT_PRIMARY
+        },
+        theme::BORDER_CARD,
+        !state.busy,
+        scalef(11.0, dpi),
+        scalef(7.0, dpi),
+    );
+
+    // Card 3: Mandatory Updater Check
+    cy += card_h + gap;
+    canvas.fill_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BG_CARD,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    let btn_y3 = cy + (card_h - btn_h) / 2;
+    canvas.draw_text_ellipsis(
+        &format!("Güncelleme Kontrolü (v{APP_VERSION})"),
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(13, dpi)) as f32,
+        (btn_x - pad - scale(24, dpi)) as f32,
+        scale(20, dpi) as f32,
+        scalef(12.5, dpi),
+        true,
+        theme::TEXT_PRIMARY,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        &format!("{}/{}", state.settings.github_owner, state.settings.github_repo),
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(36, dpi)) as f32,
+        (btn_x - pad - scale(24, dpi)) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        theme::TEXT_SECONDARY,
+        false,
+        true,
+    );
+    draw_pill_btn(
+        canvas,
+        &mut state.hitboxes,
+        state.hovered_action,
+        btn_x,
+        btn_y3,
+        btn_w,
+        btn_h,
+        "Kontrol Et",
+        ActionId::CheckUpdates,
+        theme::BTN_SEC_BG,
+        theme::BTN_SEC_HOVER,
+        theme::TEXT_PRIMARY,
+        theme::BORDER_CARD,
+        !state.busy,
+        scalef(11.0, dpi),
+        scalef(7.0, dpi),
+    );
+
+    // Card 4: Runtime Safety Info
+    cy += card_h + gap;
+    canvas.fill_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BG_CARD,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::BORDER_SUBTLE,
+        1.0,
+    );
+    canvas.draw_text_ellipsis(
+        "Güvenlik & Uyumluluk",
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(13, dpi)) as f32,
+        (card_w - scale(28, dpi)) as f32,
+        scale(20, dpi) as f32,
+        scalef(12.5, dpi),
+        true,
+        theme::TEXT_PRIMARY,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        "Yönetici: Aktif ✓  •  Windows 7–11 Uyumlu  •  C:\\ Korumalı",
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(36, dpi)) as f32,
+        (card_w - scale(28, dpi)) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        theme::SUCCESS_GREEN,
+        false,
+        true,
+    );
+}
+
+fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
+    let dpi = state.dpi;
+    let footer_h = scale(24, dpi);
+    let nav_h = scale(54, dpi);
+    let nav_y = h - footer_h - nav_h;
+
+    canvas.fill_rect(0.0, nav_y as f32, w as f32, (nav_h + footer_h) as f32, theme::BG_NAV);
+    canvas.fill_rect(0.0, nav_y as f32, w as f32, 1.0, theme::BORDER_SUBTLE);
+
+    let tabs = [
+        NavTab::Protect,
+        NavTab::Disks,
+        NavTab::Tools,
+        NavTab::Logs,
+        NavTab::Settings,
+    ];
+    let slot_w = w / 5;
+    let box_w = scale(48, dpi);
+    let box_h = scale(36, dpi);
+    let icon_sz = scalef(18.0, dpi);
+    let enabled = state.mandatory_update.is_none();
+
+    for (i, &tab) in tabs.iter().enumerate() {
+        let sx = (i as i32) * slot_w;
+        let cx = sx + slot_w / 2;
+        let cy = nav_y + nav_h / 2;
+        let active = state.active_tab == tab;
+        let action = ActionId::SwitchTab(tab);
+        let hovered = enabled && state.hovered_action == Some(action);
+
+        if active {
+            let ind_w = scale(26, dpi);
+            canvas.fill_round_rect(
+                (cx - ind_w / 2) as f32,
+                (nav_y + 1) as f32,
+                ind_w as f32,
+                scalef(2.5, dpi),
+                1.2,
+                theme::ACCENT_CYAN,
+            );
+            canvas.fill_round_rect(
+                (cx - box_w / 2) as f32,
+                (cy - box_h / 2) as f32,
+                box_w as f32,
+                box_h as f32,
+                scalef(10.0, dpi),
+                theme::BG_NAV_ACTIVE,
+            );
+        } else if hovered {
+            canvas.fill_round_rect(
+                (cx - box_w / 2) as f32,
+                (cy - box_h / 2) as f32,
+                box_w as f32,
+                box_h as f32,
+                scalef(10.0, dpi),
+                theme::BTN_SEC_BG,
+            );
+        }
+
+        let icon_col = if active {
+            theme::ACCENT_CYAN
+        } else if hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::NAV_ICON_MUTED
+        };
+
+        match tab {
+            NavTab::Protect => canvas.draw_nav_shield(cx as f32, cy as f32, icon_sz, icon_col),
+            NavTab::Disks => canvas.draw_nav_disks(cx as f32, cy as f32, icon_sz, icon_col),
+            NavTab::Tools => canvas.draw_nav_tools(cx as f32, cy as f32, icon_sz, icon_col),
+            NavTab::Logs => canvas.draw_nav_logs(cx as f32, cy as f32, icon_sz, icon_col),
+            NavTab::Settings => canvas.draw_nav_settings(cx as f32, cy as f32, icon_sz, icon_col),
+        }
+
+        state.hitboxes.push(HitBox {
+            x: sx,
+            y: nav_y,
+            w: slot_w,
+            h: nav_h,
+            action,
+            enabled,
+        });
+    }
+
+    canvas.fill_rect(
+        0.0,
+        (h - footer_h) as f32,
+        w as f32,
+        1.0,
+        theme::BORDER_SUBTLE,
+    );
+    canvas.draw_text_ellipsis(
+        &format!("USB HDD DISK SECURITY X  •  v{APP_VERSION}"),
+        0.0,
+        (h - footer_h) as f32,
+        w as f32,
+        footer_h as f32,
+        scalef(10.0, dpi),
+        false,
+        theme::TEXT_MUTED,
+        true,
+        true,
+    );
+}
+
 fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
     let Some(m) = &state.mandatory_update else {
         return;
     };
     let dpi = state.dpi;
-
-    // Clear all underlying hitboxes so user cannot bypass mandatory update
     state.hitboxes.clear();
 
-    // Dim backdrop
     canvas.fill_rect(0.0, 0.0, w as f32, h as f32, theme::BG_OVERLAY);
 
-    let card_w = scale(440, dpi).min(w - scale(32, dpi));
+    let card_w = (w - scale(36, dpi)).min(scale(390, dpi));
     let card_h = if m.failed_error.is_some() {
-        scale(264, dpi)
+        scale(256, dpi)
     } else {
-        scale(216, dpi)
+        scale(206, dpi)
     };
     let cx = (w - card_w) / 2;
     let cy = (h - card_h) / 2;
@@ -1077,7 +2537,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         cy as f32,
         card_w as f32,
         card_h as f32,
-        scalef(12.0, dpi),
+        scalef(13.0, dpi),
         theme::BG_CARD,
     );
     canvas.draw_round_rect(
@@ -1085,54 +2545,52 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         cy as f32,
         card_w as f32,
         card_h as f32,
-        scalef(12.0, dpi),
+        scalef(13.0, dpi),
         theme::BORDER_ACTIVE,
-        1.4,
+        1.3,
     );
 
-    let pad = scale(22, dpi);
+    let pad = scale(20, dpi);
     let ix = cx + pad;
-    let iy = cy + scale(20, dpi);
-    let isz = scale(32, dpi);
+    let iy = cy + scale(18, dpi);
+    let isz = scale(30, dpi);
     canvas.draw_hicon(state.big_icon, ix, iy, isz, isz);
 
-    let tx = ix + isz + scale(12, dpi);
+    let tx = ix + isz + scale(10, dpi);
     canvas.draw_text_ellipsis(
         "ZORUNLU GÜNCELLEME",
         tx as f32,
         iy as f32,
-        (card_w - pad * 2 - isz - scale(12, dpi)) as f32,
+        (card_w - pad * 2 - isz - scale(10, dpi)) as f32,
         scale(20, dpi) as f32,
-        scalef(15.0, dpi),
+        scalef(14.0, dpi),
         true,
         theme::TEXT_PRIMARY,
         false,
         true,
     );
-
-    let ver_pill = format!("v{}  →  v{}", APP_VERSION, m.release.version);
     draw_micro_pill(
         canvas,
         tx,
-        iy + scale(22, dpi),
-        scale(128, dpi),
-        scale(19, dpi),
-        &ver_pill,
+        iy + scale(21, dpi),
+        scale(118, dpi),
+        scale(18, dpi),
+        &format!("v{APP_VERSION}  →  v{}", m.release.version),
         theme::ACCENT_CYAN_SOFT,
         theme::ACCENT_CYAN,
-        theme::BORDER_ACTIVE,
-        scalef(10.5, dpi),
+        theme::BORDER_BANNER_CYAN,
+        scalef(10.0, dpi),
         scalef(5.0, dpi),
     );
 
-    let stage_y = iy + scale(54, dpi);
+    let stage_y = iy + scale(50, dpi);
     canvas.draw_text_ellipsis(
         &m.stage_text,
         ix as f32,
         stage_y as f32,
         (card_w - pad * 2) as f32,
         scale(20, dpi) as f32,
-        scalef(12.0, dpi),
+        scalef(11.5, dpi),
         false,
         if m.failed_error.is_some() {
             theme::DANGER_RED
@@ -1143,19 +2601,17 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         true,
     );
 
-    // Progress bar
-    let bar_y = stage_y + scale(28, dpi);
+    let bar_y = stage_y + scale(26, dpi);
     let bar_w = card_w - pad * 2;
-    let bar_h = scale(10, dpi);
+    let bar_h = scale(9, dpi);
     canvas.fill_round_rect(
         ix as f32,
         bar_y as f32,
         bar_w as f32,
         bar_h as f32,
-        scalef(5.0, dpi),
+        scalef(4.5, dpi),
         theme::BORDER_SUBTLE,
     );
-
     let ratio = if m.failed_error.is_some() {
         0.0
     } else if m.stage_text.contains("doğrulanıyor") || m.stage_text.contains("yeniden") {
@@ -1170,34 +2626,33 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             bar_y as f32,
             fill_w,
             bar_h as f32,
-            scalef(5.0, dpi),
+            scalef(4.5, dpi),
             theme::GRAD_CYAN_HOVER_TOP,
             theme::GRAD_CYAN_BOT,
         );
     }
 
     if let Some(err) = &m.failed_error {
-        let err_y = bar_y + scale(18, dpi);
         canvas.draw_text(
             err,
             ix as f32,
-            err_y as f32,
+            (bar_y + scale(16, dpi)) as f32,
             bar_w as f32,
             scale(48, dpi) as f32,
-            scalef(11.0, dpi),
+            scalef(10.5, dpi),
             false,
             theme::TEXT_SECONDARY,
             false,
             false,
         );
 
-        let btn_y = cy + card_h - scale(48, dpi);
+        let btn_y = cy + card_h - scale(46, dpi);
         let btn_h = scale(32, dpi);
-        let gap = scale(10, dpi);
+        let gap = scale(8, dpi);
         let retry_w = (bar_w - gap) * 2 / 3;
         let exit_w = bar_w - gap - retry_w;
 
-        draw_gradient_cta(
+        draw_pill_btn(
             canvas,
             &mut state.hitboxes,
             state.hovered_action,
@@ -1207,15 +2662,15 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             btn_h,
             "Tekrar Dene",
             ActionId::RetryMandatoryUpdate,
-            theme::GRAD_CYAN_TOP,
-            theme::GRAD_CYAN_BOT,
-            theme::GRAD_CYAN_HOVER_TOP,
-            theme::GRAD_CYAN_HOVER_BOT,
+            theme::CTA_SKY,
+            theme::CTA_SKY_HOVER,
+            theme::TEXT_DARK,
+            0,
             true,
-            scalef(12.5, dpi),
-            scalef(7.0, dpi),
+            scalef(12.0, dpi),
+            scalef(8.0, dpi),
         );
-        draw_button(
+        draw_pill_btn(
             canvas,
             &mut state.hitboxes,
             state.hovered_action,
@@ -1230,17 +2685,17 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             theme::TEXT_PRIMARY,
             theme::BORDER_CARD,
             true,
-            scalef(12.5, dpi),
-            scalef(7.0, dpi),
+            scalef(12.0, dpi),
+            scalef(8.0, dpi),
         );
     } else {
         canvas.draw_text_ellipsis(
-            "Güncelleme tamamlandığında uygulama otomatik olarak yeniden başlayacaktır.",
+            "Güncelleme tamamlandığında uygulama yeniden başlatılır.",
             ix as f32,
-            (bar_y + scale(20, dpi)) as f32,
+            (bar_y + scale(18, dpi)) as f32,
             bar_w as f32,
-            scale(22, dpi) as f32,
-            scalef(11.0, dpi),
+            scale(20, dpi) as f32,
+            scalef(10.5, dpi),
             false,
             theme::TEXT_MUTED,
             false,
@@ -1251,8 +2706,8 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
 
 fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) {
     let dpi = state.dpi;
-    let w = state.client_w.max(680);
-    let h = state.client_h.max(440);
+    let w = state.client_w.max(380);
+    let h = state.client_h.max(560);
 
     state.hitboxes.clear();
 
@@ -1260,992 +2715,22 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         return;
     };
 
-    // Gradient main background
     canvas.fill_rect_gradient(0.0, 0.0, w as f32, h as f32, theme::BG_TOP, theme::BG_BOTTOM);
 
-    // Slim Header Bar (50px)
-    let header_h = scale(50, dpi);
-    canvas.fill_rect(0.0, 0.0, w as f32, header_h as f32, theme::BG_HEADER);
-    canvas.fill_rect(
-        0.0,
-        (header_h - 1) as f32,
-        w as f32,
-        1.0,
-        theme::BORDER_SUBTLE,
-    );
+    let pad = scale(18, dpi);
+    let body_top = render_header_and_banner(state, &canvas, w, pad);
+    let body_bottom = h - scale(78, dpi);
 
-    let pad = scale(14, dpi);
-    let icon_sz = scale(26, dpi);
-    let icon_y = (header_h - icon_sz) / 2;
-    canvas.draw_hicon(state.big_icon, pad, icon_y, icon_sz, icon_sz);
-
-    let title_x = pad + icon_sz + scale(10, dpi);
-    let title_w = scale(235, dpi);
-    canvas.draw_text_ellipsis(
-        APP_NAME,
-        title_x as f32,
-        scale(8, dpi) as f32,
-        title_w as f32,
-        scale(34, dpi) as f32,
-        scalef(14.5, dpi),
-        true,
-        theme::TEXT_PRIMARY,
-        false,
-        true,
-    );
-
-    let ver_x = title_x + title_w + scale(6, dpi);
-    let ver_w = scale(50, dpi);
-    let ver_h = scale(19, dpi);
-    draw_micro_pill(
-        &canvas,
-        ver_x,
-        (header_h - ver_h) / 2,
-        ver_w,
-        ver_h,
-        &format!("v{APP_VERSION}"),
-        theme::ACCENT_CYAN_SOFT,
-        theme::ACCENT_CYAN,
-        theme::BORDER_ACTIVE,
-        scalef(10.0, dpi),
-        scalef(5.0, dpi),
-    );
-
-    // Compact top-right utility buttons
-    let btn_h = scale(28, dpi);
-    let btn_y = (header_h - btn_h) / 2;
-    let gap = scale(6, dpi);
-    let upd_w = scale(82, dpi);
-    let pin_w = scale(68, dpi);
-    let ref_w = scale(68, dpi);
-
-    let upd_x = w - pad - upd_w;
-    let pin_x = upd_x - gap - pin_w;
-    let ref_x = pin_x - gap - ref_w;
-
-    let not_busy = !state.busy && state.mandatory_update.is_none();
-    draw_button(
-        &canvas,
-        &mut state.hitboxes,
-        state.hovered_action,
-        ref_x,
-        btn_y,
-        ref_w,
-        btn_h,
-        "Yenile",
-        ActionId::Refresh,
-        theme::BTN_SEC_BG,
-        theme::BTN_SEC_HOVER,
-        theme::TEXT_PRIMARY,
-        theme::BORDER_CARD,
-        not_busy,
-        scalef(11.5, dpi),
-        scalef(6.0, dpi),
-    );
-    draw_button(
-        &canvas,
-        &mut state.hitboxes,
-        state.hovered_action,
-        pin_x,
-        btn_y,
-        pin_w,
-        btn_h,
-        if state.settings.has_pin() { "PIN ✓" } else { "PIN" },
-        ActionId::PinSettings,
-        theme::BTN_SEC_BG,
-        theme::BTN_SEC_HOVER,
-        if state.settings.has_pin() {
-            theme::ACCENT_CYAN
-        } else {
-            theme::TEXT_PRIMARY
-        },
-        if state.settings.has_pin() {
-            theme::BORDER_ACTIVE
-        } else {
-            theme::BORDER_CARD
-        },
-        not_busy,
-        scalef(11.5, dpi),
-        scalef(6.0, dpi),
-    );
-    draw_button(
-        &canvas,
-        &mut state.hitboxes,
-        state.hovered_action,
-        upd_x,
-        btn_y,
-        upd_w,
-        btn_h,
-        "Güncelle",
-        ActionId::CheckUpdates,
-        theme::BTN_SEC_BG,
-        theme::BTN_SEC_HOVER,
-        theme::TEXT_PRIMARY,
-        theme::BORDER_CARD,
-        not_busy,
-        scalef(11.5, dpi),
-        scalef(6.0, dpi),
-    );
-
-    // Compact Geometry
-    let footer_h = scale(54, dpi);
-    let content_top = header_h + scale(12, dpi);
-    let content_bottom = h - footer_h - scale(12, dpi);
-    let content_h = (content_bottom - content_top).max(scale(260, dpi));
-
-    let left_w = scale(224, dpi).min((w as f32 * 0.31) as i32);
-    let left_x = pad;
-    let right_x = left_x + left_w + scale(12, dpi);
-    let right_w = w - right_x - pad;
-
-    // Left Rail Header
-    let (rail_title, rail_col) = match state.scope {
-        ExecutionScope::ScopedToHostDisk { drive_letter } => {
-            (format!("BU DİSK ({drive_letter}:\\)"), theme::ACCENT_CYAN)
-        }
-        ExecutionScope::SystemPcAllDrives => (
-            format!("TÜM USB / HDD ({})", state.drives.len()),
-            theme::TEXT_MUTED,
-        ),
-    };
-    canvas.draw_text_ellipsis(
-        &rail_title,
-        left_x as f32,
-        content_top as f32,
-        left_w as f32,
-        scale(18, dpi) as f32,
-        scalef(10.0, dpi),
-        true,
-        rail_col,
-        false,
-        true,
-    );
-
-    let list_top = content_top + scale(22, dpi);
-    if state.drives.is_empty() {
-        canvas.fill_round_rect(
-            left_x as f32,
-            list_top as f32,
-            left_w as f32,
-            scale(116, dpi) as f32,
-            scalef(8.0, dpi),
-            theme::BG_CARD,
-        );
-        canvas.draw_round_rect(
-            left_x as f32,
-            list_top as f32,
-            left_w as f32,
-            scale(116, dpi) as f32,
-            scalef(8.0, dpi),
-            theme::BORDER_SUBTLE,
-            1.0,
-        );
-        canvas.draw_text(
-            "Takılı USB veya harici HDD yok.\n\nTakıldığında otomatik algılanır.",
-            (left_x + scale(12, dpi)) as f32,
-            (list_top + scale(14, dpi)) as f32,
-            (left_w - scale(24, dpi)) as f32,
-            scale(90, dpi) as f32,
-            scalef(11.5, dpi),
-            false,
-            theme::TEXT_MUTED,
-            true,
-            true,
-        );
-    } else {
-        let card_h = scale(58, dpi);
-        let card_gap = scale(8, dpi);
-        let start = state.scroll_offset.min(state.drives.len().saturating_sub(1));
-        for (vis_idx, idx) in (start..state.drives.len()).enumerate() {
-            let d = &state.drives[idx];
-            let cy = list_top + (vis_idx as i32) * (card_h + card_gap);
-            if cy + card_h > content_bottom {
-                break;
-            }
-            let selected = idx == state.selected_idx;
-            let hovered = state.hovered_action == Some(ActionId::SelectDrive(idx));
-            let bg = if selected {
-                theme::BG_CARD_SELECTED
-            } else if hovered {
-                theme::BG_CARD_HOVER
-            } else {
-                theme::BG_CARD
-            };
-            let border = if selected {
-                theme::BORDER_ACTIVE
-            } else {
-                theme::BORDER_SUBTLE
-            };
-
-            canvas.fill_round_rect(
-                left_x as f32,
-                cy as f32,
-                left_w as f32,
-                card_h as f32,
-                scalef(8.0, dpi),
-                bg,
-            );
-            canvas.draw_round_rect(
-                left_x as f32,
-                cy as f32,
-                left_w as f32,
-                card_h as f32,
-                scalef(8.0, dpi),
-                border,
-                if selected { 1.4 } else { 1.0 },
-            );
-
-            if selected {
-                canvas.fill_round_rect(
-                    (left_x + 1) as f32,
-                    (cy + scale(8, dpi)) as f32,
-                    scale(3, dpi) as f32,
-                    (card_h - scale(16, dpi)) as f32,
-                    scalef(2.0, dpi),
-                    theme::ACCENT_CYAN,
-                );
-            }
-
-            let mode = classify_protection_mode(d);
-            let (dot_col, pill_txt) = match mode {
-                ProtectionMode::ProtectedGptPortable => (theme::SUCCESS_GREEN, "KİLİT"),
-                ProtectionMode::ProtectedMbrLocal => (theme::SUCCESS_GREEN, "YEREL"),
-                ProtectionMode::ProtectedAclOnly => (theme::WARN_AMBER, "ACL"),
-                ProtectionMode::PendingRemount => (theme::WARN_AMBER, "BEKLE"),
-                ProtectionMode::WritableMaintenance => (theme::DANGER_RED, "AÇIK"),
-            };
-
-            let inner_pad = scale(10, dpi);
-            let pill_w = scale(48, dpi);
-            let pill_h = scale(17, dpi);
-            let pill_x = left_x + left_w - inner_pad - pill_w;
-            let pill_y = cy + scale(8, dpi);
-
-            canvas.draw_text_ellipsis(
-                &format!("{}:\\ {}", d.letter, d.label),
-                (left_x + inner_pad) as f32,
-                (cy + scale(7, dpi)) as f32,
-                (left_w - inner_pad * 2 - pill_w - scale(6, dpi)) as f32,
-                scale(19, dpi) as f32,
-                scalef(12.5, dpi),
-                true,
-                theme::TEXT_PRIMARY,
-                false,
-                true,
-            );
-
-            canvas.fill_round_rect(
-                pill_x as f32,
-                pill_y as f32,
-                pill_w as f32,
-                pill_h as f32,
-                scalef(4.0, dpi),
-                dot_col,
-            );
-            canvas.draw_text_ellipsis(
-                pill_txt,
-                pill_x as f32,
-                pill_y as f32,
-                pill_w as f32,
-                pill_h as f32,
-                scalef(9.5, dpi),
-                true,
-                theme::TEXT_DARK,
-                true,
-                true,
-            );
-
-            let kind_short = d.media_kind.short_badge();
-            let multi_tag = if d.is_multiboot_disk { " • M" } else { "" };
-            let sub = format!(
-                "{kind_short}{multi_tag} • {} • {} • {}",
-                d.partition_style.display_name(),
-                d.filesystem,
-                format_bytes(d.total_bytes)
-            );
-            canvas.draw_text_ellipsis(
-                &sub,
-                (left_x + inner_pad) as f32,
-                (cy + scale(27, dpi)) as f32,
-                (left_w - inner_pad * 2) as f32,
-                scale(16, dpi) as f32,
-                scalef(10.5, dpi),
-                false,
-                theme::TEXT_MUTED,
-                false,
-                true,
-            );
-
-            let bar_y = cy + scale(47, dpi);
-            let bar_w = left_w - inner_pad * 2;
-            let bar_h = scale(4, dpi);
-            canvas.fill_round_rect(
-                (left_x + inner_pad) as f32,
-                bar_y as f32,
-                bar_w as f32,
-                bar_h as f32,
-                scalef(2.0, dpi),
-                theme::BORDER_SUBTLE,
-            );
-            if d.total_bytes > 0 {
-                let ratio = (d.used_bytes() as f64 / d.total_bytes as f64).clamp(0.03, 1.0);
-                let fill_w = (bar_w as f64 * ratio) as i32;
-                canvas.fill_round_rect(
-                    (left_x + inner_pad) as f32,
-                    bar_y as f32,
-                    fill_w as f32,
-                    bar_h as f32,
-                    scalef(2.0, dpi),
-                    theme::ACCENT_CYAN,
-                );
-            }
-
-            state.hitboxes.push(HitBox {
-                x: left_x,
-                y: cy,
-                w: left_w,
-                h: card_h,
-                action: ActionId::SelectDrive(idx),
-                enabled: state.mandatory_update.is_none(),
-            });
-        }
+    match state.active_tab {
+        NavTab::Protect => render_tab_protect(state, &canvas, w, body_top, body_bottom, pad),
+        NavTab::Disks => render_tab_disks(state, &canvas, w, body_top, body_bottom, pad),
+        NavTab::Tools => render_tab_tools(state, &canvas, w, body_top, body_bottom, pad),
+        NavTab::Logs => render_tab_logs(state, &canvas, w, body_top, body_bottom, pad),
+        NavTab::Settings => render_tab_settings(state, &canvas, w, body_top, body_bottom, pad),
     }
 
-    // Right Compact Workspace Card
-    canvas.fill_round_rect(
-        right_x as f32,
-        content_top as f32,
-        right_w as f32,
-        content_h as f32,
-        scalef(10.0, dpi),
-        theme::BG_CARD,
-    );
-    canvas.draw_round_rect(
-        right_x as f32,
-        content_top as f32,
-        right_w as f32,
-        content_h as f32,
-        scalef(10.0, dpi),
-        theme::BORDER_SUBTLE,
-        1.0,
-    );
+    render_bottom_nav(state, &canvas, w, h);
 
-    let r_pad = scale(14, dpi);
-    let rx = right_x + r_pad;
-    let rw = right_w - r_pad * 2;
-
-    if let Some(d) = state.selected_drive().cloned() {
-        let mode = classify_protection_mode(&d);
-        let (banner_bg, banner_border, banner_fg, banner_title, banner_desc, locked_ok, pending_ok) =
-            match mode {
-                ProtectionMode::ProtectedGptPortable => (
-                    theme::SUCCESS_BG,
-                    theme::SUCCESS_GREEN,
-                    theme::SUCCESS_GREEN,
-                    "KORUMA AKTİF — GPT SALT-OKUNUR",
-                    "Defender ve virüsler dosya silemez/yazamıyor (tüm PC'lerde aktif).",
-                    true,
-                    false,
-                ),
-                ProtectionMode::ProtectedMbrLocal => (
-                    theme::SUCCESS_BG,
-                    theme::SUCCESS_GREEN,
-                    theme::SUCCESS_GREEN,
-                    "KORUMA AKTİF — MBR YEREL KİLİT",
-                    "Bu bilgisayarda silme ve yazma engelli (taşınabilir kilit için GPT önerilir).",
-                    true,
-                    false,
-                ),
-                ProtectionMode::ProtectedAclOnly => (
-                    theme::WARN_BG,
-                    theme::WARN_AMBER,
-                    theme::WARN_AMBER,
-                    "KISMI KORUMA — SADECE NTFS ACL",
-                    "Defender engeli için ana salt-okunur koruma kilidini açın.",
-                    false,
-                    true,
-                ),
-                ProtectionMode::PendingRemount => (
-                    theme::WARN_BG,
-                    theme::WARN_AMBER,
-                    theme::WARN_AMBER,
-                    "BEKLEMEDE — DİSKİ ÇIKARIP TAKIN",
-                    "Bayrak diske yazıldı; yeniden bağlandığında kilit aktifleşecek.",
-                    false,
-                    true,
-                ),
-                ProtectionMode::WritableMaintenance => (
-                    theme::DANGER_BG,
-                    theme::DANGER_RED,
-                    theme::DANGER_RED,
-                    "BAKIM MODU — YAZILABİLİR",
-                    "Program ekleyip silebilirsiniz. İşiniz bitince kilitlemeyi unutmayın.",
-                    false,
-                    false,
-                ),
-            };
-
-        let banner_y = content_top + scale(14, dpi);
-        let banner_h = scale(64, dpi);
-        canvas.fill_round_rect(
-            rx as f32,
-            banner_y as f32,
-            rw as f32,
-            banner_h as f32,
-            scalef(8.0, dpi),
-            banner_bg,
-        );
-        canvas.draw_round_rect(
-            rx as f32,
-            banner_y as f32,
-            rw as f32,
-            banner_h as f32,
-            scalef(8.0, dpi),
-            banner_border,
-            1.1,
-        );
-
-        let glyph_sz = scale(34, dpi);
-        let glyph_x = rx + scale(12, dpi);
-        let glyph_y = banner_y + (banner_h - glyph_sz) / 2;
-        canvas.draw_shield_glyph(
-            glyph_x as f32,
-            glyph_y as f32,
-            glyph_sz as f32,
-            banner_fg,
-            locked_ok,
-            pending_ok,
-        );
-
-        let txt_x = glyph_x + glyph_sz + scale(12, dpi);
-        let badge_w = scale(44, dpi);
-        let kind_w = scale(52, dpi);
-        let badge_h = scale(18, dpi);
-        let part_x = rx + rw - scale(10, dpi) - badge_w;
-        let kind_x = part_x - scale(6, dpi) - kind_w;
-
-        draw_micro_pill(
-            &canvas,
-            kind_x,
-            banner_y + scale(10, dpi),
-            kind_w,
-            badge_h,
-            d.media_kind.short_badge(),
-            theme::ACCENT_CYAN_SOFT,
-            theme::ACCENT_CYAN,
-            theme::BORDER_ACTIVE,
-            scalef(9.5, dpi),
-            scalef(4.0, dpi),
-        );
-        draw_micro_pill(
-            &canvas,
-            part_x,
-            banner_y + scale(10, dpi),
-            badge_w,
-            badge_h,
-            d.partition_style.display_name(),
-            theme::BG_CARD,
-            theme::TEXT_SECONDARY,
-            theme::BORDER_CARD,
-            scalef(9.5, dpi),
-            scalef(4.0, dpi),
-        );
-
-        let txt_w = kind_x - txt_x - scale(8, dpi);
-        canvas.draw_text_ellipsis(
-            banner_title,
-            txt_x as f32,
-            (banner_y + scale(9, dpi)) as f32,
-            txt_w as f32,
-            scale(20, dpi) as f32,
-            scalef(13.0, dpi),
-            true,
-            banner_fg,
-            false,
-            true,
-        );
-        canvas.draw_text_ellipsis(
-            banner_desc,
-            txt_x as f32,
-            (banner_y + scale(33, dpi)) as f32,
-            (rw - (txt_x - rx) - scale(10, dpi)) as f32,
-            scale(20, dpi) as f32,
-            scalef(11.0, dpi),
-            false,
-            theme::TEXT_SECONDARY,
-            false,
-            true,
-        );
-
-        // Specs + Inline Partition Map
-        let specs_y = banner_y + banner_h + scale(12, dpi);
-        let boot_tag = match d.boot_media {
-            BootMediaKind::StandardStorage => "Arşiv",
-            BootMediaKind::WindowsSetupUsb => "Format USB",
-            BootMediaKind::VentoyMultiboot => "Ventoy",
-            BootMediaKind::MultibootDualPartition => "Multiboot",
-            BootMediaKind::EfiBootPartition => "EFI Boot",
-        };
-        let model_part = if d.hardware_model.is_empty() {
-            d.media_kind.display_name().to_string()
-        } else {
-            format!("{} ({})", d.media_kind.display_name(), d.hardware_model)
-        };
-        let specs_str = format!(
-            "{}:\\ {}  •  {}  •  {}  •  {}  •  {} (Boş: {})",
-            d.letter,
-            d.label,
-            model_part,
-            boot_tag,
-            d.filesystem,
-            format_bytes(d.total_bytes),
-            format_bytes(d.free_bytes)
-        );
-        canvas.draw_text_ellipsis(
-            &specs_str,
-            rx as f32,
-            specs_y as f32,
-            rw as f32,
-            scale(19, dpi) as f32,
-            scalef(11.0, dpi),
-            false,
-            theme::TEXT_SECONDARY,
-            false,
-            true,
-        );
-
-        let mut next_y = specs_y + scale(26, dpi);
-        if d.disk_partitions.len() >= 2 {
-            let mut px = rx;
-            let py = next_y;
-            let ph = scale(20, dpi);
-            let pgap = scale(6, dpi);
-            for p in &d.disk_partitions {
-                let who = match p.drive_letter {
-                    Some(l) => format!("{l}:\\"),
-                    None => "Gizli".to_string(),
-                };
-                let role = if p.is_efi_or_boot_helper {
-                    "EFI ✓".to_string()
-                } else {
-                    p.filesystem.clone().unwrap_or_else(|| "Bölüm".to_string())
-                };
-                let chip_txt = format!("{}: {} {}", p.partition_number, who, role);
-                let chip_w = scale(88, dpi).min(rx + rw - px);
-                if chip_w < scale(54, dpi) {
-                    break;
-                }
-                let is_curr = p.drive_letter == Some(d.letter);
-                draw_micro_pill(
-                    &canvas,
-                    px,
-                    py,
-                    chip_w,
-                    ph,
-                    &chip_txt,
-                    if is_curr {
-                        theme::ACCENT_CYAN_SOFT
-                    } else {
-                        theme::BTN_SEC_BG
-                    },
-                    if p.is_efi_or_boot_helper {
-                        theme::SUCCESS_GREEN
-                    } else if is_curr {
-                        theme::ACCENT_CYAN
-                    } else {
-                        theme::TEXT_SECONDARY
-                    },
-                    if is_curr {
-                        theme::BORDER_ACTIVE
-                    } else {
-                        theme::BORDER_SUBTLE
-                    },
-                    scalef(9.5, dpi),
-                    scalef(5.0, dpi),
-                );
-                px += chip_w + pgap;
-            }
-            next_y += scale(28, dpi);
-        }
-
-        // Primary Gradient CTA Row
-        let toggle_y = next_y;
-        let toggle_h = scale(38, dpi);
-        let can_toggle = not_busy && !d.is_efi_or_reserved;
-        let siblings = collect_sibling_lockable_drives(&state.drives, &d);
-
-        if siblings.len() >= 2 {
-            let any_unlocked = siblings
-                .iter()
-                .any(|s| !classify_protection_mode(s).is_protected());
-            let (whole_lbl, t_n, b_n, t_h, b_h) = if any_unlocked {
-                (
-                    format!("TÜM DİSKİ KİLİTLE ({} BÖLÜM)", siblings.len()),
-                    theme::GRAD_CYAN_TOP,
-                    theme::GRAD_CYAN_BOT,
-                    theme::GRAD_CYAN_HOVER_TOP,
-                    theme::GRAD_CYAN_HOVER_BOT,
-                )
-            } else {
-                (
-                    format!("TÜM DİSKİ AÇ ({} BÖLÜM)", siblings.len()),
-                    theme::GRAD_AMBER_TOP,
-                    theme::GRAD_AMBER_BOT,
-                    theme::GRAD_AMBER_HOVER_TOP,
-                    theme::GRAD_AMBER_HOVER_BOT,
-                )
-            };
-
-            if d.partition_style == PartitionStyle::Gpt {
-                let s_gap = scale(8, dpi);
-                let l_w = ((rw - s_gap) as f32 * 0.62) as i32;
-                let r_w = rw - s_gap - l_w;
-                draw_gradient_cta(
-                    &canvas,
-                    &mut state.hitboxes,
-                    state.hovered_action,
-                    rx,
-                    toggle_y,
-                    l_w,
-                    toggle_h,
-                    &whole_lbl,
-                    ActionId::ToggleWholeDiskProtect,
-                    t_n,
-                    b_n,
-                    t_h,
-                    b_h,
-                    not_busy,
-                    scalef(12.5, dpi),
-                    scalef(8.0, dpi),
-                );
-                let one_lbl = if mode.is_protected() {
-                    format!("Sadece {}:\\ Aç", d.letter)
-                } else {
-                    format!("Sadece {}:\\ Kilitle", d.letter)
-                };
-                draw_button(
-                    &canvas,
-                    &mut state.hitboxes,
-                    state.hovered_action,
-                    rx + l_w + s_gap,
-                    toggle_y,
-                    r_w,
-                    toggle_h,
-                    &one_lbl,
-                    ActionId::ToggleProtect,
-                    theme::BTN_SEC_BG,
-                    theme::BTN_SEC_HOVER,
-                    theme::TEXT_PRIMARY,
-                    theme::BORDER_ACTIVE,
-                    can_toggle,
-                    scalef(11.5, dpi),
-                    scalef(8.0, dpi),
-                );
-            } else {
-                let letters: Vec<String> =
-                    siblings.iter().map(|s| format!("{}:\\", s.letter)).collect();
-                let mbr_lbl = if any_unlocked {
-                    format!("TÜM DİSKİ KİLİTLE (MBR: {})", letters.join(" + "))
-                } else {
-                    format!("TÜM DİSKİ AÇ (MBR: {})", letters.join(" + "))
-                };
-                draw_gradient_cta(
-                    &canvas,
-                    &mut state.hitboxes,
-                    state.hovered_action,
-                    rx,
-                    toggle_y,
-                    rw,
-                    toggle_h,
-                    &mbr_lbl,
-                    ActionId::ToggleWholeDiskProtect,
-                    t_n,
-                    b_n,
-                    t_h,
-                    b_h,
-                    not_busy,
-                    scalef(12.5, dpi),
-                    scalef(8.0, dpi),
-                );
-            }
-        } else {
-            let (lbl, t_n, b_n, t_h, b_h) = if mode.is_protected() {
-                (
-                    "BAKIM MODUNU AÇ (KİLİDİ KALDIR)",
-                    theme::GRAD_AMBER_TOP,
-                    theme::GRAD_AMBER_BOT,
-                    theme::GRAD_AMBER_HOVER_TOP,
-                    theme::GRAD_AMBER_HOVER_BOT,
-                )
-            } else {
-                (
-                    "KORUMAYI AÇ (SALT-OKUNUR KİLİTLE)",
-                    theme::GRAD_CYAN_TOP,
-                    theme::GRAD_CYAN_BOT,
-                    theme::GRAD_CYAN_HOVER_TOP,
-                    theme::GRAD_CYAN_HOVER_BOT,
-                )
-            };
-            draw_gradient_cta(
-                &canvas,
-                &mut state.hitboxes,
-                state.hovered_action,
-                rx,
-                toggle_y,
-                rw,
-                toggle_h,
-                lbl,
-                ActionId::ToggleProtect,
-                t_n,
-                b_n,
-                t_h,
-                b_h,
-                can_toggle,
-                scalef(13.0, dpi),
-                scalef(8.0, dpi),
-            );
-        }
-
-        // Toggle Switch Row
-        let sw_y = toggle_y + toggle_h + scale(11, dpi);
-        let sw_w = scale(34, dpi);
-        let sw_h = scale(18, dpi);
-        canvas.draw_toggle_switch(
-            rx as f32,
-            sw_y as f32,
-            sw_w as f32,
-            sw_h as f32,
-            state.settings.enable_ntfs_acl_on_protect,
-            not_busy,
-        );
-        canvas.draw_text_ellipsis(
-            "NTFS ek izin kilidi (ACL)",
-            (rx + sw_w + scale(8, dpi)) as f32,
-            sw_y as f32,
-            scale(210, dpi) as f32,
-            sw_h as f32,
-            scalef(11.0, dpi),
-            false,
-            theme::TEXT_SECONDARY,
-            false,
-            true,
-        );
-        if d.running_from_this_drive {
-            canvas.draw_text_ellipsis(
-                "• USB içinden çalışıyor",
-                (rx + rw - scale(140, dpi)) as f32,
-                sw_y as f32,
-                scale(140, dpi) as f32,
-                sw_h as f32,
-                scalef(10.5, dpi),
-                false,
-                theme::ACCENT_CYAN,
-                false,
-                true,
-            );
-        }
-        state.hitboxes.push(HitBox {
-            x: rx,
-            y: sw_y - 2,
-            w: scale(250, dpi),
-            h: sw_h + 4,
-            action: ActionId::ToggleNtfsAcl,
-            enabled: not_busy,
-        });
-
-        // Compact 2-Row Tool Grid
-        let row_h = scale(32, dpi);
-        let gap = scale(8, dpi);
-        let grid_y1 = sw_y + sw_h + scale(12, dpi);
-        let col_w2 = (rw - gap) / 2;
-
-        draw_button(
-            &canvas,
-            &mut state.hitboxes,
-            state.hovered_action,
-            rx,
-            grid_y1,
-            col_w2,
-            row_h,
-            if d.has_manifest {
-                "BLAKE3 İmza Güncelle"
-            } else {
-                "BLAKE3 İmza Al"
-            },
-            ActionId::SnapshotManifest,
-            theme::BTN_SEC_BG,
-            theme::BTN_SEC_HOVER,
-            theme::TEXT_PRIMARY,
-            theme::BORDER_CARD,
-            not_busy,
-            scalef(11.5, dpi),
-            scalef(6.0, dpi),
-        );
-        draw_button(
-            &canvas,
-            &mut state.hitboxes,
-            state.hovered_action,
-            rx + col_w2 + gap,
-            grid_y1,
-            rw - col_w2 - gap,
-            row_h,
-            "Bütünlüğü Doğrula",
-            ActionId::VerifyManifest,
-            theme::BTN_SEC_BG,
-            theme::BTN_SEC_HOVER,
-            theme::TEXT_PRIMARY,
-            theme::BORDER_CARD,
-            not_busy && d.has_manifest,
-            scalef(11.5, dpi),
-            scalef(6.0, dpi),
-        );
-
-        let grid_y2 = grid_y1 + row_h + gap;
-        let col_w3 = (rw - gap * 2) / 3;
-        draw_button(
-            &canvas,
-            &mut state.hitboxes,
-            state.hovered_action,
-            rx,
-            grid_y2,
-            col_w3,
-            row_h,
-            "Tehdit Tara",
-            ActionId::ScanThreats,
-            theme::BTN_SEC_BG,
-            theme::BTN_SEC_HOVER,
-            theme::TEXT_PRIMARY,
-            theme::BORDER_CARD,
-            not_busy,
-            scalef(11.5, dpi),
-            scalef(6.0, dpi),
-        );
-        draw_button(
-            &canvas,
-            &mut state.hitboxes,
-            state.hovered_action,
-            rx + col_w3 + gap,
-            grid_y2,
-            col_w3,
-            row_h,
-            "Temizle",
-            ActionId::CleanThreats,
-            theme::BTN_SEC_BG,
-            theme::BTN_SEC_HOVER,
-            theme::TEXT_PRIMARY,
-            theme::BORDER_CARD,
-            not_busy && !d.volume_is_read_only,
-            scalef(11.5, dpi),
-            scalef(6.0, dpi),
-        );
-        draw_button(
-            &canvas,
-            &mut state.hitboxes,
-            state.hovered_action,
-            rx + (col_w3 + gap) * 2,
-            grid_y2,
-            rw - (col_w3 + gap) * 2,
-            row_h,
-            if d.has_autorun_vaccine {
-                "Autorun Aşısı ✓"
-            } else {
-                "Autorun Aşısı"
-            },
-            ActionId::ApplyVaccine,
-            theme::BTN_SEC_BG,
-            theme::BTN_SEC_HOVER,
-            if d.has_autorun_vaccine {
-                theme::SUCCESS_GREEN
-            } else {
-                theme::TEXT_PRIMARY
-            },
-            theme::BORDER_CARD,
-            not_busy && !d.volume_is_read_only,
-            scalef(11.5, dpi),
-            scalef(6.0, dpi),
-        );
-    } else {
-        canvas.draw_text(
-            "Sol listeden bir USB bellek veya harici HDD seçin.\n\nC:\\ sistem diski güvenlik nedeniyle listeden gizlenir.",
-            rx as f32,
-            (content_top + scale(54, dpi)) as f32,
-            rw as f32,
-            scale(120, dpi) as f32,
-            scalef(12.0, dpi),
-            false,
-            theme::TEXT_MUTED,
-            true,
-            true,
-        );
-    }
-
-    // Compact Bottom Status Strip (54px)
-    let footer_y = h - footer_h;
-    canvas.fill_rect(0.0, footer_y as f32, w as f32, footer_h as f32, theme::BG_FOOTER);
-    canvas.fill_rect(0.0, footer_y as f32, w as f32, 1.0, theme::BORDER_SUBTLE);
-
-    if state.busy {
-        canvas.fill_rect_gradient(
-            0.0,
-            footer_y as f32,
-            (w as f32) * 0.45,
-            scale(3, dpi) as f32,
-            theme::GRAD_CYAN_HOVER_TOP,
-            theme::GRAD_CYAN_BOT,
-        );
-        canvas.draw_text_ellipsis(
-            &state.busy_label,
-            pad as f32,
-            (footer_y + scale(6, dpi)) as f32,
-            (w - pad * 2) as f32,
-            scale(20, dpi) as f32,
-            scalef(11.0, dpi),
-            true,
-            theme::ACCENT_CYAN,
-            false,
-            true,
-        );
-    }
-
-    let start_y = if state.busy {
-        footer_y + scale(27, dpi)
-    } else {
-        footer_y + scale(8, dpi)
-    };
-    let max_lines = if state.busy { 1 } else { 2 };
-    let line_h = scale(18, dpi);
-    let recent: Vec<&LogEntry> = state.logs.iter().rev().take(max_lines).collect();
-    for (i, entry) in recent.into_iter().rev().enumerate() {
-        let ly = start_y + (i as i32) * line_h;
-        let dot_col = match entry.tone {
-            LogTone::Info => theme::ACCENT_CYAN,
-            LogTone::Success => theme::SUCCESS_GREEN,
-            LogTone::Warn => theme::WARN_AMBER,
-            LogTone::Error => theme::DANGER_RED,
-        };
-        let dot_sz = scale(6, dpi);
-        canvas.fill_ellipse(
-            pad as f32,
-            (ly + (line_h - dot_sz) / 2) as f32,
-            dot_sz as f32,
-            dot_sz as f32,
-            dot_col,
-        );
-        canvas.draw_text_ellipsis(
-            &entry.text,
-            (pad + dot_sz + scale(8, dpi)) as f32,
-            ly as f32,
-            (w - pad * 2 - dot_sz - scale(8, dpi)) as f32,
-            line_h as f32,
-            scalef(11.0, dpi),
-            false,
-            theme::TEXT_SECONDARY,
-            false,
-            true,
-        );
-    }
-
-    // Mandatory Update Overlay (renders on top and disables underlying controls)
     if state.mandatory_update.is_some() {
         render_mandatory_update_overlay(state, &canvas, w, h);
     }
@@ -2279,8 +2764,8 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam as *mut MINMAXINFO);
-            mmi.ptMinTrackSize.x = scale(700, state.dpi);
-            mmi.ptMinTrackSize.y = scale(460, state.dpi);
+            mmi.ptMinTrackSize.x = scale(400, state.dpi);
+            mmi.ptMinTrackSize.y = scale(620, state.dpi);
             0
         }
         WM_SIZE => {
@@ -2326,7 +2811,10 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
-            if state.mandatory_update.is_none() && state.drives.len() > 4 {
+            if state.mandatory_update.is_none()
+                && state.active_tab == NavTab::Disks
+                && state.drives.len() > 3
+            {
                 let delta = ((wparam >> 16) & 0xFFFF) as i16;
                 if delta < 0 && state.scroll_offset + 1 < state.drives.len() {
                     state.scroll_offset += 1;
@@ -2471,8 +2959,8 @@ pub fn run_gui() -> Result<(), String> {
         text: format!("{APP_NAME} v{APP_VERSION} başlatıldı (sistem diski korumalı)."),
     });
 
-    let win_w = 760;
-    let win_h = 500;
+    let win_w = 440;
+    let win_h = 680;
     let scr_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(win_w);
     let scr_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(win_h);
     let pos_x = (scr_w - win_w) / 2;
@@ -2483,6 +2971,7 @@ pub fn run_gui() -> Result<(), String> {
         dpi: 96,
         client_w: win_w,
         client_h: win_h,
+        active_tab: NavTab::Protect,
         settings,
         scope: ExecutionScope::SystemPcAllDrives,
         drives: Vec::new(),
