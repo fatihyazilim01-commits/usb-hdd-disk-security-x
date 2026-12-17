@@ -1,13 +1,16 @@
 use crate::core::acl;
 use crate::core::integrity;
 use crate::core::safety::{
-    self, can_display_drive, is_protected_gpt_type_guid, toggle_gpt_readonly_bit,
-    validate_toggle_allowed, DISK_ATTRIBUTE_READ_ONLY, GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY,
+    self, can_display_drive, collect_sibling_lockable_drives, is_boot_helper_partition,
+    is_protected_gpt_type_guid, toggle_gpt_readonly_bit, validate_toggle_allowed,
+    DISK_ATTRIBUTE_READ_ONLY, GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY,
 };
 use crate::core::types::{
-    BootMediaKind, BusKind, DriveInfo, PartitionStyle, ProtectionOpResult,
+    BootMediaKind, BusKind, DriveInfo, PartitionStyle, PhysicalPartitionSummary,
+    ProtectionOpResult,
 };
 use crate::core::vaccine;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
@@ -21,7 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DISK_ATTRIBUTES,
+    DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
+    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
     IOCTL_DISK_GET_PARTITION_INFO_EX, IOCTL_DISK_SET_DISK_ATTRIBUTES,
     IOCTL_DISK_SET_PARTITION_INFO_EX, IOCTL_DISK_UPDATE_PROPERTIES,
     IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
@@ -236,6 +240,73 @@ fn query_disk_readonly_attr(disk_num: u32) -> bool {
     ok != 0 && (attrs.attributes & DISK_ATTRIBUTE_READ_ONLY) != 0
 }
 
+fn query_physical_disk_layout(disk_num: u32) -> Vec<(u32, u64, bool, bool)> {
+    let disk_path = format!("\\\\.\\PhysicalDrive{disk_num}");
+    let Ok(handle) = open_device_handle(&disk_path, 0) else {
+        return Vec::new();
+    };
+    let mut aligned_buf = vec![0u64; 1024]; // 8192 bytes, 8-byte aligned
+    let buf_bytes = aligned_buf.len() * size_of::<u64>();
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0,
+            IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+            null(),
+            0,
+            aligned_buf.as_mut_ptr() as *mut _,
+            buf_bytes as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < size_of::<DRIVE_LAYOUT_INFORMATION_EX>() {
+        return Vec::new();
+    }
+
+    let layout = unsafe { &*(aligned_buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
+    let header_to_entry =
+        (layout.PartitionEntry.as_ptr() as usize).saturating_sub(aligned_buf.as_ptr() as usize);
+    let max_entries_in_buf = (returned as usize).saturating_sub(header_to_entry)
+        / size_of::<PARTITION_INFORMATION_EX>();
+    let count = (layout.PartitionCount as usize).min(max_entries_in_buf);
+
+    let mut out = Vec::new();
+    for idx in 0..count {
+        let entry = unsafe { &*layout.PartitionEntry.as_ptr().add(idx) };
+        if entry.PartitionLength <= 0 || entry.PartitionNumber == 0 {
+            continue;
+        }
+        if entry.PartitionStyle == PARTITION_STYLE_MBR {
+            let mbr = unsafe { entry.Anonymous.Mbr };
+            if mbr.PartitionType == 0 {
+                continue;
+            }
+            out.push((
+                entry.PartitionNumber,
+                entry.PartitionLength as u64,
+                false,
+                false,
+            ));
+        } else if entry.PartitionStyle == PARTITION_STYLE_GPT {
+            let gpt = unsafe { entry.Anonymous.Gpt };
+            let guid_bytes: [u8; 16] = unsafe { std::mem::transmute(gpt.PartitionType) };
+            if guid_bytes == [0u8; 16] {
+                continue;
+            }
+            let is_efi = is_protected_gpt_type_guid(&guid_bytes);
+            let gpt_ro = (gpt.Attributes & GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY) != 0;
+            out.push((
+                entry.PartitionNumber,
+                entry.PartitionLength as u64,
+                is_efi,
+                gpt_ro,
+            ));
+        }
+    }
+    out
+}
+
 fn detect_system_drive_and_disk() -> (char, Option<u32>) {
     let mut win_dir = [0u16; 260];
     let len = unsafe { GetSystemWindowsDirectoryW(win_dir.as_mut_ptr(), win_dir.len() as u32) };
@@ -253,8 +324,8 @@ fn detect_system_drive_and_disk() -> (char, Option<u32>) {
     (sys_letter, sys_disk)
 }
 
-fn detect_boot_media(root_path: &str, label: &str, is_efi_or_reserved: bool) -> BootMediaKind {
-    if is_efi_or_reserved || label.eq_ignore_ascii_case("VTOYEFI") {
+fn detect_boot_media(root_path: &str, is_efi_or_helper: bool) -> BootMediaKind {
+    if is_efi_or_helper {
         return BootMediaKind::EfiBootPartition;
     }
     let root = Path::new(root_path);
@@ -270,6 +341,16 @@ fn detect_boot_media(root_path: &str, label: &str, is_efi_or_reserved: bool) -> 
         || root.join("EFI").join("BOOT").is_dir();
     if has_sources_wim && has_bootmgr {
         return BootMediaKind::WindowsSetupUsb;
+    }
+    let has_multiboot_dirs = root.join("boot").join("grub").is_dir()
+        || root.join("grub").is_dir()
+        || root.join("SSTR").is_dir()
+        || root.join("_ISO").is_dir()
+        || root.join("AIO").is_dir()
+        || root.join("HBCD").is_dir()
+        || root.join("Multiboot").is_dir();
+    if has_multiboot_dirs {
+        return BootMediaKind::MultibootDualPartition;
     }
     BootMediaKind::StandardStorage
 }
@@ -362,12 +443,14 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
             _ => false,
         };
 
-        let (partition_style, partition_number, gpt_attributes, is_efi_or_reserved) =
+        let (partition_style, partition_number, gpt_attributes, is_efi_guid) =
             query_partition_info(&volume_path).unwrap_or((PartitionStyle::Unknown, None, 0, false));
         let gpt_read_only_flag = (gpt_attributes & GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY) != 0;
         let disk_read_only_flag = disk_number.map(query_disk_readonly_attr).unwrap_or(false);
 
-        let boot_media = detect_boot_media(&root_path, &label, is_efi_or_reserved);
+        let is_efi_or_helper =
+            is_boot_helper_partition(is_efi_guid, &label, &filesystem, total_bytes);
+        let boot_media = detect_boot_media(&root_path, is_efi_or_helper);
         let running_from_this_drive = self_letter == Some(letter);
         let has_autorun_vaccine = vaccine::has_autorun_vaccine(&root_path);
 
@@ -386,7 +469,7 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
             is_removable,
             is_system_drive,
             same_disk_as_system,
-            is_efi_or_reserved: is_efi_or_reserved || boot_media == BootMediaKind::EfiBootPartition,
+            is_efi_or_reserved: is_efi_or_helper,
             partition_style,
             gpt_attributes,
             gpt_read_only_flag,
@@ -397,6 +480,9 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
             has_manifest: false,
             has_autorun_vaccine,
             ntfs_acl_locked: false,
+            disk_partition_count: 1,
+            disk_partitions: Vec::new(),
+            is_multiboot_disk: false,
         };
         info.has_manifest = integrity::has_saved_manifest(&info);
 
@@ -404,6 +490,125 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
             drives.push(info);
         }
     }
+
+    // Build full physical partition maps per USB/HDD disk for multiboot (FAT32 + NTFS) awareness.
+    let mut disk_layouts: HashMap<u32, Vec<(u32, u64, bool, bool)>> = HashMap::new();
+    for d in &drives {
+        if let Some(dnum) = d.disk_number {
+            disk_layouts
+                .entry(dnum)
+                .or_insert_with(|| query_physical_disk_layout(dnum));
+        }
+    }
+
+    let mut mounted_by_disk: HashMap<u32, Vec<(Option<u32>, char, String, String, u64, bool, bool)>> =
+        HashMap::new();
+    for d in &drives {
+        if let Some(dnum) = d.disk_number {
+            mounted_by_disk.entry(dnum).or_default().push((
+                d.partition_number,
+                d.letter,
+                d.label.clone(),
+                d.filesystem.clone(),
+                d.total_bytes,
+                d.is_efi_or_reserved,
+                d.gpt_read_only_flag,
+            ));
+        }
+    }
+
+    for d in &mut drives {
+        let Some(dnum) = d.disk_number else {
+            continue;
+        };
+        let mounted = mounted_by_disk.get(&dnum);
+        let raw_layout = disk_layouts.get(&dnum);
+        let mut summaries = Vec::new();
+
+        if let Some(layout) = raw_layout {
+            if !layout.is_empty() {
+                for &(pnum, size_bytes, is_efi_guid, gpt_ro) in layout {
+                    let matched = mounted.and_then(|m| {
+                        m.iter().find(|item| item.0 == Some(pnum))
+                    });
+                    if let Some((_, letter, lbl, fs_name, _, is_helper, _)) = matched {
+                        summaries.push(PhysicalPartitionSummary {
+                            partition_number: pnum,
+                            drive_letter: Some(*letter),
+                            label: Some(lbl.clone()),
+                            filesystem: Some(fs_name.clone()),
+                            size_bytes,
+                            is_efi_or_boot_helper: *is_helper || is_efi_guid,
+                            gpt_read_only: gpt_ro,
+                        });
+                    } else {
+                        summaries.push(PhysicalPartitionSummary {
+                            partition_number: pnum,
+                            drive_letter: None,
+                            label: if is_efi_guid {
+                                Some("EFI/Sistem".to_string())
+                            } else {
+                                None
+                            },
+                            filesystem: None,
+                            size_bytes,
+                            is_efi_or_boot_helper: is_efi_guid,
+                            gpt_read_only: gpt_ro,
+                        });
+                    }
+                }
+            }
+        }
+
+        if summaries.is_empty() {
+            if let Some(m) = mounted {
+                for (idx, (pnum, letter, lbl, fs_name, sz, is_helper, gpt_ro)) in m.iter().enumerate() {
+                    summaries.push(PhysicalPartitionSummary {
+                        partition_number: pnum.unwrap_or((idx + 1) as u32),
+                        drive_letter: Some(*letter),
+                        label: Some(lbl.clone()),
+                        filesystem: Some(fs_name.clone()),
+                        size_bytes: *sz,
+                        is_efi_or_boot_helper: *is_helper,
+                        gpt_read_only: *gpt_ro,
+                    });
+                }
+            }
+        }
+
+        let part_count = summaries.len().max(mounted.map(|m| m.len()).unwrap_or(1));
+        let distinct_fs: HashSet<String> = mounted
+            .map(|m| {
+                m.iter()
+                    .map(|x| x.3.to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_helper = summaries.iter().any(|p| p.is_efi_or_boot_helper);
+
+        d.disk_partition_count = part_count;
+        d.disk_partitions = summaries;
+        d.is_multiboot_disk = part_count >= 2
+            || matches!(
+                d.boot_media,
+                BootMediaKind::VentoyMultiboot | BootMediaKind::MultibootDualPartition
+            );
+        if part_count >= 2
+            && d.boot_media == BootMediaKind::StandardStorage
+            && (distinct_fs.len() >= 2 || has_helper)
+        {
+            d.boot_media = BootMediaKind::MultibootDualPartition;
+        }
+    }
+
+    drives.sort_by_key(|d| {
+        (
+            d.disk_number.unwrap_or(u32::MAX),
+            d.partition_number.unwrap_or(u32::MAX),
+            d.letter,
+        )
+    });
 
     drives
 }
@@ -717,6 +922,133 @@ pub fn set_drive_protection(
             detail_message,
         })
     }
+}
+
+pub fn set_whole_disk_protection(
+    all_drives: &[DriveInfo],
+    target: &DriveInfo,
+    enable: bool,
+    apply_ntfs_acl: bool,
+) -> Result<ProtectionOpResult, String> {
+    let siblings = collect_sibling_lockable_drives(all_drives, target);
+    if siblings.is_empty() {
+        validate_toggle_allowed(target)?;
+        return set_drive_protection(target, enable, apply_ntfs_acl);
+    }
+    if siblings.len() == 1 {
+        return set_drive_protection(&siblings[0], enable, apply_ntfs_acl);
+    }
+
+    let mut ntfs_acl_applied = false;
+    let is_gpt = target.partition_style == PartitionStyle::Gpt;
+
+    if enable {
+        for s in &siblings {
+            if apply_ntfs_acl
+                && s.filesystem.eq_ignore_ascii_case("NTFS")
+                && !s.volume_is_read_only
+            {
+                acl::lock_ntfs_volume(&s.root_path)?;
+                ntfs_acl_applied = true;
+            }
+        }
+
+        if is_gpt {
+            for s in &siblings {
+                set_gpt_readonly_attribute(s, true)?;
+            }
+            if let Some(dnum) = target.disk_number {
+                update_disk_properties(dnum);
+            }
+        } else {
+            let dnum = target.disk_number.ok_or_else(|| {
+                "Fiziksel disk numarası alınamadı; MBR koruma uygulanamadı.".to_string()
+            })?;
+            set_mbr_disk_readonly_attribute(dnum, true)?;
+            update_disk_properties(dnum);
+        }
+
+        for s in &siblings {
+            if !s.running_from_this_drive {
+                let _ = try_lock_and_dismount(&s.volume_path);
+            }
+        }
+    } else {
+        if is_gpt {
+            for s in &siblings {
+                set_gpt_readonly_attribute(s, false)?;
+            }
+            if let Some(dnum) = target.disk_number {
+                update_disk_properties(dnum);
+            }
+        } else {
+            let dnum = target.disk_number.ok_or_else(|| {
+                "Fiziksel disk numarası alınamadı; MBR kilidi açılamadı.".to_string()
+            })?;
+            set_mbr_disk_readonly_attribute(dnum, false)?;
+            update_disk_properties(dnum);
+        }
+
+        for s in &siblings {
+            if !s.running_from_this_drive {
+                let _ = try_lock_and_dismount(&s.volume_path);
+            }
+        }
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let mut verified_count = 0usize;
+    let mut part_labels = Vec::with_capacity(siblings.len());
+    for s in &siblings {
+        let now_ro = query_volume_is_read_only_now(&s.root_path);
+        if !enable && !now_ro && s.filesystem.eq_ignore_ascii_case("NTFS") {
+            let _ = acl::unlock_ntfs_volume(&s.root_path);
+        }
+        if (enable && now_ro) || (!enable && !now_ro) {
+            verified_count += 1;
+        }
+        part_labels.push(format!("{}:\\ ({})", s.letter, s.filesystem));
+    }
+
+    let all_active = verified_count == siblings.len();
+    let joined_parts = part_labels.join(" + ");
+    let detail_message = if enable {
+        if all_active {
+            if is_gpt {
+                format!(
+                    "Multiboot tüm disk korundu ({joined_parts}). GPT salt-okunur kilidi tüm bölümlerde ANINDA aktif (Defender ve virüsler dosya silemez)."
+                )
+            } else {
+                format!(
+                    "Multiboot tüm disk korundu ({joined_parts}). MBR salt-okunur kilidi bu bilgisayarda ANINDA aktif; taşınabilir tam koruma için GPT önerilir."
+                )
+            }
+        } else {
+            format!(
+                "Multiboot koruma bayrağı yazıldı ({joined_parts}; {verified_count}/{} bölüm anında aktif). Kalan bölümler için diski çıkarıp takın.",
+                siblings.len()
+            )
+        }
+    } else if all_active {
+        format!(
+            "Multiboot tüm disk Bakım Moduna alındı ({joined_parts}). Tüm bölümler şu an yazılabilir."
+        )
+    } else {
+        format!(
+            "Multiboot koruma bayrağı kaldırıldı ({joined_parts}; {verified_count}/{} bölüm açıldı). Kalan bölümler için diski çıkarıp takın.",
+            siblings.len()
+        )
+    };
+
+    Ok(ProtectionOpResult {
+        enabled: enable,
+        active_immediately: all_active,
+        pending_remount: !all_active,
+        gpt_portable: is_gpt,
+        ntfs_acl_applied,
+        detail_message,
+    })
 }
 
 #[allow(dead_code)]

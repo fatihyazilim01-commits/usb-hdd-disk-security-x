@@ -8,7 +8,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default GitHub Releases repository coordinates for the built-in updater.
 /// Users or forks can override this in `%LOCALAPPDATA%\UsbHddDiskSecurityX\settings.json`.
-pub const DEFAULT_GITHUB_OWNER: &str = "YOUR_GITHUB_USERNAME";
+pub const DEFAULT_GITHUB_OWNER: &str = "fatihyazilim01-commits";
 pub const DEFAULT_GITHUB_REPO: &str = "usb-hdd-disk-security-x";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

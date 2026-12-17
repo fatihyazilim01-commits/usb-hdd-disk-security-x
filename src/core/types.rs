@@ -47,6 +47,7 @@ pub enum BootMediaKind {
     StandardStorage,
     WindowsSetupUsb,
     VentoyMultiboot,
+    MultibootDualPartition,
     EfiBootPartition,
 }
 
@@ -56,9 +57,21 @@ impl BootMediaKind {
             BootMediaKind::StandardStorage => "Depolama / Arşiv",
             BootMediaKind::WindowsSetupUsb => "Windows Format USB",
             BootMediaKind::VentoyMultiboot => "Ventoy Multiboot USB",
+            BootMediaKind::MultibootDualPartition => "Multiboot (Çoklu Bölüm)",
             BootMediaKind::EfiBootPartition => "EFI Boot Bölümü",
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PhysicalPartitionSummary {
+    pub partition_number: u32,
+    pub drive_letter: Option<char>,
+    pub label: Option<String>,
+    pub filesystem: Option<String>,
+    pub size_bytes: u64,
+    pub is_efi_or_boot_helper: bool,
+    pub gpt_read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +126,9 @@ pub struct DriveInfo {
     pub has_manifest: bool,
     pub has_autorun_vaccine: bool,
     pub ntfs_acl_locked: bool,
+    pub disk_partition_count: usize,
+    pub disk_partitions: Vec<PhysicalPartitionSummary>,
+    pub is_multiboot_disk: bool,
 }
 
 impl DriveInfo {

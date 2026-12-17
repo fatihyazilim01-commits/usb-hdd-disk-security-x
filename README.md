@@ -7,7 +7,10 @@
 - **Tek Tıkla Koruma / Bakım Modu (Salt-Okunur Kalkan):**
   - **GPT Diskler (UEFI Format USB, Ventoy GPT, Program HDD):** `GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY` bayrağını doğrudan bölüm tablosuna yazar. Disk başka bir Windows 7–11 bilgisayara takıldığında dahi otomatik salt-okunur bağlanır; Windows Defender arşivinizdeki araçları silemez, virüsler dosya yazamaz.
   - **MBR Diskler:** `IOCTL_DISK_SET_DISK_ATTRIBUTES` ile yerel salt-okunur koruma ve NTFS disklerde isteğe bağlı kök izin kilidi (`SetNamedSecurityInfoW`) uygular.
-- **Format USB & Ventoy Dostu:** `C:\` sistem diski, sistemle aynı fiziksel disk ve `EFI` / `VTOYEFI` bölümleri asla kilitlenmez. Resmi Windows Kurulum `autorun.inf` dosyalarına dokunulmaz.
+- **Format USB & Multiboot (Çoklu Bölüm) Dostu:**
+  - Çift/çoklu bölümlü (**FAT32 + NTFS / exFAT**, **Ventoy**, **Rufus `UEFI_NTFS`**) multiboot USB ve HDD'lerde fiziksel diskteki tüm bölümleri haritalar.
+  - Tek tıkla diskin tüm kilitlemeye uygun bölümlerini (**FAT32 + NTFS**) birlikte koruyabilir veya GPT disklerde sadece veri/arşiv bölümünü Bakım Moduna alabilirsiniz.
+  - `C:\` sistem diski, sistemle aynı fiziksel disk, `EFI` / `MSR` / `VTOYEFI` / `UEFI_NTFS` önyükleme yardımcı bölümleri asla kilitlenmez; resmi Windows Kurulum `autorun.inf` dosyalarına dokunulmaz.
 - **BLAKE3 Bütünlük İmzalama & Doğrulama:** Diski kilitlemeden önce tüm dosyaların BLAKE3 özetini alır; müşteriden döndüğünde değiştirilen, eklenen veya silinen dosyaları anında yakalar.
 - **Kısayol Virüsü & Autorun Temizleyici:** Gizlenen (`Hidden + System`) gerçek klasörleri geri görünür yapar; şüpheli `.lnk`, `.vbs`, `.scr`, `autorun.inf` kalıntılarını güvenli karantinaya alır.
 - **Yönetici PIN Koruması:** İsteğe bağlı tuzlu SHA-256 PIN ile koruma kaldırma işlemini kilitler.
@@ -29,7 +32,7 @@ cargo build --release
 
 ## GitHub Üzerinden Otomatik Güncelleme Ayarı
 
-1. Uygulama içindeki **Güncelle** butonuna tıklayarak kendi `GitHub Kullanıcı Adı` ve `Depo Adı` bilginizi girin (veya `src/config.rs` içindeki `DEFAULT_GITHUB_OWNER` sabitini güncelleyip yeniden derleyin).
+1. Varsayılan güncelleme kaynağı `fatihyazilim01-commits/usb-hdd-disk-security-x` olarak ayarlıdır; dilerseniz uygulama içindeki **Güncelle** butonundan kendi GitHub `Kullanıcı Adı` ve `Depo Adı` bilginizi değiştirebilirsiniz.
 2. Yeni sürüm yayınlamak için etiket (tag) oluşturun:
    ```bash
    git tag v1.0.1

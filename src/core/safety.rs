@@ -22,6 +22,48 @@ pub fn is_protected_gpt_type_guid(guid_bytes: &[u8; 16]) -> bool {
     *guid_bytes == EFI_SYSTEM_PARTITION_GUID_BYTES || *guid_bytes == MICROSOFT_RESERVED_GUID_BYTES
 }
 
+pub fn is_boot_helper_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_uppercase().as_str(),
+        "VTOYEFI" | "UEFI_NTFS" | "UEFI-NTFS" | "ESP" | "EFI"
+    )
+}
+
+pub fn is_boot_helper_partition(
+    is_efi_guid: bool,
+    label: &str,
+    filesystem: &str,
+    total_bytes: u64,
+) -> bool {
+    if is_efi_guid || is_boot_helper_label(label) {
+        return true;
+    }
+    let fs_upper = filesystem.trim().to_ascii_uppercase();
+    matches!(fs_upper.as_str(), "FAT" | "FAT12" | "FAT16")
+        && total_bytes > 0
+        && total_bytes <= 64 * 1024 * 1024
+}
+
+pub fn collect_sibling_lockable_drives(
+    all_drives: &[DriveInfo],
+    target: &DriveInfo,
+) -> Vec<DriveInfo> {
+    match target.disk_number {
+        Some(disk_num) => all_drives
+            .iter()
+            .filter(|d| d.disk_number == Some(disk_num) && validate_toggle_allowed(d).is_ok())
+            .cloned()
+            .collect(),
+        None => {
+            if validate_toggle_allowed(target).is_ok() {
+                vec![target.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
 pub fn can_display_drive(drive: &DriveInfo) -> bool {
     if drive.is_system_drive || drive.same_disk_as_system {
         return false;
@@ -139,6 +181,9 @@ mod tests {
             has_manifest: false,
             has_autorun_vaccine: false,
             ntfs_acl_locked: false,
+            disk_partition_count: 1,
+            disk_partitions: Vec::new(),
+            is_multiboot_disk: false,
         }
     }
 
@@ -185,5 +230,54 @@ mod tests {
 
         d.volume_is_read_only = true;
         assert_eq!(classify_protection_mode(&d), ProtectionMode::ProtectedGptPortable);
+    }
+
+    #[test]
+    fn boot_helper_detection_protects_vtoyefi_and_uefi_ntfs_but_allows_fat32_multiboot() {
+        assert!(is_boot_helper_partition(true, "EFI", "FAT32", 100 * 1024 * 1024));
+        assert!(is_boot_helper_partition(false, "VTOYEFI", "FAT", 32 * 1024 * 1024));
+        assert!(is_boot_helper_partition(false, "UEFI_NTFS", "FAT", 1024 * 1024));
+        assert!(is_boot_helper_partition(false, "BOOT", "FAT16", 16 * 1024 * 1024));
+
+        // 4 GB FAT32 Grub/Multiboot partition MUST be lockable (not treated as tiny helper).
+        assert!(!is_boot_helper_partition(
+            false,
+            "MULTIBOOT",
+            "FAT32",
+            4u64 * 1024 * 1024 * 1024
+        ));
+    }
+
+    #[test]
+    fn collect_sibling_lockable_drives_groups_fat32_and_ntfs_excluding_efi_and_other_disks() {
+        let mut p1_fat32 = sample_usb_gpt();
+        p1_fat32.letter = 'E';
+        p1_fat32.filesystem = "FAT32".to_string();
+        p1_fat32.disk_number = Some(2);
+        p1_fat32.partition_number = Some(1);
+
+        let mut p2_ntfs = sample_usb_gpt();
+        p2_ntfs.letter = 'F';
+        p2_ntfs.filesystem = "NTFS".to_string();
+        p2_ntfs.disk_number = Some(2);
+        p2_ntfs.partition_number = Some(2);
+
+        let mut p3_efi = sample_usb_gpt();
+        p3_efi.letter = 'G';
+        p3_efi.filesystem = "FAT".to_string();
+        p3_efi.disk_number = Some(2);
+        p3_efi.partition_number = Some(3);
+        p3_efi.is_efi_or_reserved = true;
+
+        let mut other_disk = sample_usb_gpt();
+        other_disk.letter = 'H';
+        other_disk.disk_number = Some(3);
+        other_disk.partition_number = Some(1);
+
+        let all = vec![p1_fat32.clone(), p2_ntfs, p3_efi, other_disk];
+        let siblings = collect_sibling_lockable_drives(&all, &p1_fat32);
+        assert_eq!(siblings.len(), 2);
+        assert_eq!(siblings[0].letter, 'E');
+        assert_eq!(siblings[1].letter, 'F');
     }
 }

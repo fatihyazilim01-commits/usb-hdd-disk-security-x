@@ -1,8 +1,10 @@
 use crate::config::{load_settings, save_settings, AppSettings, APP_NAME, APP_VERSION};
-use crate::core::disk::{enumerate_usb_drives, set_drive_protection};
+use crate::core::disk::{
+    enumerate_usb_drives, set_drive_protection, set_whole_disk_protection,
+};
 use crate::core::integrity::{create_and_save_manifest, verify_manifest};
 use crate::core::pin::{generate_salt_hex, hash_pin, verify_pin};
-use crate::core::safety::classify_protection_mode;
+use crate::core::safety::{classify_protection_mode, collect_sibling_lockable_drives};
 use crate::core::types::{
     BootMediaKind, DriveInfo, PartitionStyle, ProtectionMode, ThreatScanReport, UpdateCheckResult,
     VaccineStatus,
@@ -51,6 +53,7 @@ enum ActionId {
     PinSettings,
     CheckUpdates,
     ToggleProtect,
+    ToggleWholeDiskProtect,
     ToggleNtfsAcl,
     SnapshotManifest,
     VerifyManifest,
@@ -402,6 +405,50 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
                 let res = set_drive_protection(&drive, enable, apply_acl)
+                    .map(|r| r.detail_message);
+                post_worker_event(hwnd, WorkerEvent::ProtectionFinished(res));
+            });
+        }
+        ActionId::ToggleWholeDiskProtect => {
+            if state.busy {
+                return;
+            }
+            let Some(drive) = state.selected_drive().cloned() else {
+                return;
+            };
+            let siblings = collect_sibling_lockable_drives(&state.drives, &drive);
+            let any_unlocked = siblings
+                .iter()
+                .any(|s| !classify_protection_mode(s).is_protected());
+            let enable = any_unlocked;
+
+            if !enable && !verify_pin_if_configured(state) {
+                return;
+            }
+
+            if enable
+                && drive.partition_style == PartitionStyle::Mbr
+                && !ask_yes_no(
+                    state.hwnd,
+                    "MBR Çoklu Bölüm Uyarısı",
+                    "Bu multiboot USB disk MBR bölüm düzeninde.\n\nMBR salt-okunur kilidi bu bilgisayarda diskin tüm bölümlerini (FAT32 + NTFS) korur ve Defender/virüsleri durdurur; ancak başka bir bilgisayara takıldığında taşınabilir salt-okunur için diskin GPT olması gerekir.\n\nDevam etmek istiyor musunuz?",
+                )
+            {
+                return;
+            }
+
+            let all_drives = state.drives.clone();
+            let apply_acl = state.settings.enable_ntfs_acl_on_protect;
+            state.busy = true;
+            state.busy_label = if enable {
+                "Multiboot diskin tüm uygun bölümleri korunuyor...".to_string()
+            } else {
+                "Multiboot diskin tüm bölümleri Bakım Moduna alınıyor...".to_string()
+            };
+            let hwnd = state.hwnd;
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+            std::thread::spawn(move || {
+                let res = set_whole_disk_protection(&all_drives, &drive, enable, apply_acl)
                     .map(|r| r.detail_message);
                 post_worker_event(hwnd, WorkerEvent::ProtectionFinished(res));
             });
@@ -1055,9 +1102,19 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 true,
             );
 
+            let disk_tag = d
+                .disk_number
+                .map(|n| format!("D{n}"))
+                .unwrap_or_else(|| "USB".to_string());
+            let multi_tag = if d.is_multiboot_disk {
+                " • MULTİ"
+            } else {
+                ""
+            };
             let sub = format!(
-                "{} • {} • {} • {}",
-                d.bus_kind.display_name(),
+                "{}{} • {} • {} • {}",
+                disk_tag,
+                multi_tag,
                 d.partition_style.display_name(),
                 d.filesystem,
                 format_bytes(d.total_bytes)
@@ -1224,6 +1281,7 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
             BootMediaKind::StandardStorage => "Depolama / Program Arşivi",
             BootMediaKind::WindowsSetupUsb => "Windows Format USB (Kurulum Uyumlu)",
             BootMediaKind::VentoyMultiboot => "Ventoy Multiboot USB",
+            BootMediaKind::MultibootDualPartition => "Multiboot Çoklu Bölüm (FAT32 + NTFS)",
             BootMediaKind::EfiBootPartition => "EFI Boot Bölümü (Korumalı)",
         };
         let disk_id_txt = d
@@ -1270,41 +1328,182 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
             true,
         );
 
-        // Primary toggle button
-        let toggle_y = specs_y + scale(54, dpi);
+        let mut next_y = specs_y + scale(52, dpi);
+        if d.disk_partitions.len() >= 2 {
+            let parts_txt: Vec<String> = d
+                .disk_partitions
+                .iter()
+                .map(|p| {
+                    let who = match p.drive_letter {
+                        Some(l) => format!("{l}:\\"),
+                        None => "Gizli".to_string(),
+                    };
+                    let fs_or_role = if p.is_efi_or_boot_helper {
+                        "EFI/Yardımcı".to_string()
+                    } else {
+                        p.filesystem.clone().unwrap_or_else(|| "Bölüm".to_string())
+                    };
+                    format!("[{}: {} {}]", p.partition_number, who, fs_or_role)
+                })
+                .collect();
+            let map_line = format!(
+                "{} Haritası ({} Bölüm): {}",
+                disk_id_txt,
+                d.disk_partition_count,
+                parts_txt.join(" • ")
+            );
+            canvas.draw_text(
+                &map_line,
+                rx as f32,
+                next_y as f32,
+                rw as f32,
+                scale(20, dpi) as f32,
+                scalef(11.0, dpi),
+                true,
+                theme::ACCENT_CYAN,
+                false,
+                true,
+            );
+            next_y += scale(28, dpi);
+        }
+
+        // Primary toggle row (supports multi-partition FAT32 + NTFS locking)
+        let toggle_y = next_y;
         let toggle_h = scale(44, dpi);
         let can_toggle = not_busy && !d.is_efi_or_reserved;
-        let (tgl_lbl, tgl_bg, tgl_hover) = if mode.is_protected() {
-            (
-                "BAKIM MODUNU AÇ (KİLİDİ KALDIR)",
-                theme::WARN_AMBER,
-                0xFFFBBF24,
-            )
+        let siblings = collect_sibling_lockable_drives(&state.drives, &d);
+
+        if siblings.len() >= 2 {
+            let any_unlocked = siblings
+                .iter()
+                .any(|s| !classify_protection_mode(s).is_protected());
+            let (whole_lbl, whole_bg, whole_hover) = if any_unlocked {
+                (
+                    format!("TÜM DİSKİ KİLİTLE ({} BÖLÜM)", siblings.len()),
+                    theme::ACCENT_CYAN,
+                    theme::ACCENT_CYAN_HOVER,
+                )
+            } else {
+                (
+                    format!("TÜM DİSKİ AÇ ({} BÖLÜM)", siblings.len()),
+                    theme::WARN_AMBER,
+                    0xFFFBBF24,
+                )
+            };
+
+            if d.partition_style == PartitionStyle::Gpt {
+                let split_gap = scale(10, dpi);
+                let left_btn_w = ((rw - split_gap) as f32 * 0.62) as i32;
+                let right_btn_w = rw - split_gap - left_btn_w;
+                draw_button(
+                    &canvas,
+                    &mut state.hitboxes,
+                    state.hovered_action,
+                    rx,
+                    toggle_y,
+                    left_btn_w,
+                    toggle_h,
+                    &whole_lbl,
+                    ActionId::ToggleWholeDiskProtect,
+                    whole_bg,
+                    whole_hover,
+                    theme::TEXT_DARK,
+                    whole_bg,
+                    not_busy,
+                    scalef(13.0, dpi),
+                    scalef(9.0, dpi),
+                );
+                let (one_lbl, one_bg, one_hover) = if mode.is_protected() {
+                    (
+                        format!("Sadece {}:\\ Aç", d.letter),
+                        theme::BTN_SECONDARY,
+                        theme::BTN_SECONDARY_HOVER,
+                    )
+                } else {
+                    (
+                        format!("Sadece {}:\\ Kilitle", d.letter),
+                        theme::BTN_SECONDARY,
+                        theme::BTN_SECONDARY_HOVER,
+                    )
+                };
+                draw_button(
+                    &canvas,
+                    &mut state.hitboxes,
+                    state.hovered_action,
+                    rx + left_btn_w + split_gap,
+                    toggle_y,
+                    right_btn_w,
+                    toggle_h,
+                    &one_lbl,
+                    ActionId::ToggleProtect,
+                    one_bg,
+                    one_hover,
+                    theme::TEXT_PRIMARY,
+                    theme::BORDER_ACTIVE,
+                    can_toggle,
+                    scalef(12.5, dpi),
+                    scalef(9.0, dpi),
+                );
+            } else {
+                let part_letters: Vec<String> =
+                    siblings.iter().map(|s| format!("{}:\\", s.letter)).collect();
+                let mbr_lbl = if any_unlocked {
+                    format!("TÜM DİSKİ KİLİTLE (MBR: {})", part_letters.join(" + "))
+                } else {
+                    format!("TÜM DİSKİ AÇ (MBR: {})", part_letters.join(" + "))
+                };
+                draw_button(
+                    &canvas,
+                    &mut state.hitboxes,
+                    state.hovered_action,
+                    rx,
+                    toggle_y,
+                    rw,
+                    toggle_h,
+                    &mbr_lbl,
+                    ActionId::ToggleWholeDiskProtect,
+                    whole_bg,
+                    whole_hover,
+                    theme::TEXT_DARK,
+                    whole_bg,
+                    not_busy,
+                    scalef(13.5, dpi),
+                    scalef(9.0, dpi),
+                );
+            }
         } else {
-            (
-                "KORUMAYI AÇ (SALT-OKUNUR KİLİTLE)",
-                theme::ACCENT_CYAN,
-                theme::ACCENT_CYAN_HOVER,
-            )
-        };
-        draw_button(
-            &canvas,
-            &mut state.hitboxes,
-            state.hovered_action,
-            rx,
-            toggle_y,
-            rw,
-            toggle_h,
-            tgl_lbl,
-            ActionId::ToggleProtect,
-            tgl_bg,
-            tgl_hover,
-            theme::TEXT_DARK,
-            tgl_bg,
-            can_toggle,
-            scalef(14.0, dpi),
-            scalef(9.0, dpi),
-        );
+            let (tgl_lbl, tgl_bg, tgl_hover) = if mode.is_protected() {
+                (
+                    "BAKIM MODUNU AÇ (KİLİDİ KALDIR)",
+                    theme::WARN_AMBER,
+                    0xFFFBBF24,
+                )
+            } else {
+                (
+                    "KORUMAYI AÇ (SALT-OKUNUR KİLİTLE)",
+                    theme::ACCENT_CYAN,
+                    theme::ACCENT_CYAN_HOVER,
+                )
+            };
+            draw_button(
+                &canvas,
+                &mut state.hitboxes,
+                state.hovered_action,
+                rx,
+                toggle_y,
+                rw,
+                toggle_h,
+                tgl_lbl,
+                ActionId::ToggleProtect,
+                tgl_bg,
+                tgl_hover,
+                theme::TEXT_DARK,
+                tgl_bg,
+                can_toggle,
+                scalef(14.0, dpi),
+                scalef(9.0, dpi),
+            );
+        }
 
         // NTFS ACL checkbox toggle row
         let chk_y = toggle_y + toggle_h + scale(12, dpi);
@@ -1756,8 +1955,8 @@ pub fn run_gui() -> Result<(), String> {
     let mut state = Box::new(AppState {
         hwnd: 0,
         dpi: 96,
-        client_w: 980,
-        client_h: 640,
+        client_w: 1000,
+        client_h: 690,
         settings,
         drives: Vec::new(),
         selected_idx: 0,
@@ -1780,9 +1979,9 @@ pub fn run_gui() -> Result<(), String> {
             title_w.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             120,
-            80,
-            980,
-            660,
+            60,
+            1000,
+            690,
             0,
             0,
             hinstance,
