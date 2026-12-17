@@ -99,6 +99,49 @@ impl ProtectionMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceMediaKind {
+    UsbFlash,
+    ExternalHdd,
+    ExternalSsd,
+    SdCard,
+    UnknownExternal,
+}
+
+impl DeviceMediaKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            DeviceMediaKind::UsbFlash => "USB Flash Bellek",
+            DeviceMediaKind::ExternalHdd => "Harici HDD",
+            DeviceMediaKind::ExternalSsd => "Harici SSD",
+            DeviceMediaKind::SdCard => "SD / Hafıza Kartı",
+            DeviceMediaKind::UnknownExternal => "Harici Disk",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            DeviceMediaKind::UsbFlash => "FLASH",
+            DeviceMediaKind::ExternalHdd => "HDD",
+            DeviceMediaKind::ExternalSsd => "SSD",
+            DeviceMediaKind::SdCard => "SD",
+            DeviceMediaKind::UnknownExternal => "USB",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionScope {
+    SystemPcAllDrives,
+    ScopedToHostDisk { drive_letter: char },
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveScanResult {
+    pub scope: ExecutionScope,
+    pub drives: Vec<DriveInfo>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DriveInfo {
     pub letter: char,
@@ -112,6 +155,9 @@ pub struct DriveInfo {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub bus_kind: BusKind,
+    pub media_kind: DeviceMediaKind,
+    pub hardware_model: String,
+    pub incurs_seek_penalty: Option<bool>,
     pub is_removable: bool,
     pub is_system_drive: bool,
     pub same_disk_as_system: bool,

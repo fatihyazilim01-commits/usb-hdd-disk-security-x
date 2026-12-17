@@ -1,13 +1,14 @@
 use crate::core::acl;
 use crate::core::integrity;
 use crate::core::safety::{
-    self, can_display_drive, collect_sibling_lockable_drives, is_boot_helper_partition,
-    is_protected_gpt_type_guid, toggle_gpt_readonly_bit, validate_toggle_allowed,
-    DISK_ATTRIBUTE_READ_ONLY, GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY,
+    self, can_display_drive, classify_device_media_kind, collect_sibling_lockable_drives,
+    filter_drives_for_execution_scope, is_boot_helper_partition, is_protected_gpt_type_guid,
+    toggle_gpt_readonly_bit, validate_toggle_allowed, DISK_ATTRIBUTE_READ_ONLY,
+    GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY,
 };
 use crate::core::types::{
-    BootMediaKind, BusKind, DriveInfo, PartitionStyle, PhysicalPartitionSummary,
-    ProtectionOpResult,
+    BootMediaKind, BusKind, DriveInfo, DriveScanResult, ExecutionScope, PartitionStyle,
+    PhysicalPartitionSummary, ProtectionOpResult,
 };
 use crate::core::vaccine;
 use std::collections::{HashMap, HashSet};
@@ -24,14 +25,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME,
+    FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
     IOCTL_DISK_GET_PARTITION_INFO_EX, IOCTL_DISK_SET_DISK_ATTRIBUTES,
     IOCTL_DISK_SET_PARTITION_INFO_EX, IOCTL_DISK_UPDATE_PROPERTIES,
     IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
     PARTITION_STYLE_MBR, PARTITION_STYLE_RAW, PropertyStandardQuery, SET_DISK_ATTRIBUTES,
     SET_PARTITION_INFORMATION_EX, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    StorageDeviceProperty, StorageDeviceSeekPenaltyProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -128,9 +129,19 @@ fn query_disk_extent(volume_path: &str) -> Option<u32> {
     }
 }
 
-fn query_bus_and_removable(device_path: &str) -> (BusKind, bool) {
+fn extract_cstr_at(buf: &[u8], limit: usize, offset: u32) -> String {
+    let start = offset as usize;
+    if offset == 0 || start >= limit || start >= buf.len() {
+        return String::new();
+    }
+    let slice = &buf[start..limit.min(buf.len())];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+fn query_storage_device_info(device_path: &str) -> (BusKind, bool, String) {
     let Ok(handle) = open_device_handle(device_path, 0) else {
-        return (BusKind::Other(0), false);
+        return (BusKind::Other(0), false, String::new());
     };
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,
@@ -152,7 +163,7 @@ fn query_bus_and_removable(device_path: &str) -> (BusKind, bool) {
         )
     };
     if ok == 0 || (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
-        return (BusKind::Other(0), false);
+        return (BusKind::Other(0), false, String::new());
     }
     let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
     let bus_u32 = desc.BusType as u32;
@@ -165,7 +176,50 @@ fn query_bus_and_removable(device_path: &str) -> (BusKind, bool) {
         other => BusKind::Other(other),
     };
     let removable = desc.RemovableMedia != 0;
-    (bus_kind, removable)
+    let limit = (returned as usize).min(buf.len());
+    let vendor = extract_cstr_at(&buf, limit, desc.VendorIdOffset);
+    let product = extract_cstr_at(&buf, limit, desc.ProductIdOffset);
+    let model = match (vendor.is_empty(), product.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => vendor,
+        (true, false) => product,
+        (false, false) => {
+            if product.to_ascii_lowercase().starts_with(&vendor.to_ascii_lowercase()) {
+                product
+            } else {
+                format!("{vendor} {product}")
+            }
+        }
+    };
+    (bus_kind, removable, model)
+}
+
+fn query_seek_penalty(device_path: &str) -> Option<bool> {
+    let handle = open_device_handle(device_path, 0).ok()?;
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0; 1],
+    };
+    let mut desc: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { zeroed() };
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const _ as *const _,
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            &mut desc as *mut _ as *mut _,
+            size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok != 0 && (returned as usize) >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() {
+        Some(desc.IncursSeekPenalty != 0)
+    } else {
+        None
+    }
 }
 
 fn query_partition_info(volume_path: &str) -> Option<(PartitionStyle, Option<u32>, u64, bool)> {
@@ -367,6 +421,10 @@ fn current_exe_drive_letter() -> Option<char> {
 }
 
 pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
+    enumerate_drives_with_scope().drives
+}
+
+pub fn enumerate_drives_with_scope() -> DriveScanResult {
     let (sys_letter, sys_disk) = detect_system_drive_and_disk();
     let self_letter = current_exe_drive_letter();
     let self_disk = self_letter.and_then(|l| query_disk_extent(&format!("\\\\.\\{l}:")));
@@ -431,12 +489,21 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
         }
 
         let disk_number = query_disk_extent(&volume_path);
-        let (bus_kind, dev_removable) = if let Some(dnum) = disk_number {
-            query_bus_and_removable(&format!("\\\\.\\PhysicalDrive{dnum}"))
+        let prop_target = if let Some(dnum) = disk_number {
+            format!("\\\\.\\PhysicalDrive{dnum}")
         } else {
-            query_bus_and_removable(&volume_path)
+            volume_path.clone()
         };
+        let (bus_kind, dev_removable, hardware_model) = query_storage_device_info(&prop_target);
+        let incurs_seek_penalty = query_seek_penalty(&prop_target);
         let is_removable = drive_type == DRIVE_REMOVABLE_TYPE || dev_removable;
+        let media_kind = classify_device_media_kind(
+            bus_kind,
+            is_removable,
+            incurs_seek_penalty,
+            &hardware_model,
+            total_bytes,
+        );
 
         let is_system_drive = letter == sys_letter;
         let same_disk_as_system = match (disk_number, sys_disk) {
@@ -471,6 +538,9 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
             total_bytes,
             free_bytes: total_free,
             bus_kind,
+            media_kind,
+            hardware_model,
+            incurs_seek_penalty,
             is_removable,
             is_system_drive,
             same_disk_as_system,
@@ -608,6 +678,14 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
         }
     }
 
+    let host_drive_found = drives
+        .iter()
+        .any(|d| d.running_from_this_drive || d.same_disk_as_running_exe);
+    let running_from_external_drive =
+        self_letter.map(|sl| sl != sys_letter).unwrap_or(false) && host_drive_found;
+
+    let mut drives = filter_drives_for_execution_scope(drives, running_from_external_drive);
+
     drives.sort_by_key(|d| {
         (
             !d.same_disk_as_running_exe && !d.running_from_this_drive,
@@ -618,7 +696,15 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
         )
     });
 
-    drives
+    let scope = if running_from_external_drive {
+        ExecutionScope::ScopedToHostDisk {
+            drive_letter: self_letter.unwrap_or('?'),
+        }
+    } else {
+        ExecutionScope::SystemPcAllDrives
+    };
+
+    DriveScanResult { scope, drives }
 }
 
 fn update_disk_properties(disk_num: u32) {

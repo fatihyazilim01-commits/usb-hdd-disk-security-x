@@ -1,6 +1,6 @@
 use crate::config::{load_settings, save_settings, AppSettings, APP_NAME, APP_VERSION};
 use crate::core::disk::{
-    enumerate_usb_drives, set_drive_protection, set_whole_disk_protection,
+    enumerate_drives_with_scope, set_drive_protection, set_whole_disk_protection,
 };
 use crate::core::integrity::{create_and_save_manifest, verify_manifest};
 use crate::core::pin::{generate_salt_hex, hash_pin, verify_pin};
@@ -8,8 +8,8 @@ use crate::core::safety::{
     classify_protection_mode, collect_sibling_lockable_drives, select_preferred_drive_index,
 };
 use crate::core::types::{
-    BootMediaKind, DriveInfo, PartitionStyle, ProtectionMode, ReleaseInfo, ThreatScanReport,
-    UpdateCheckResult, VaccineStatus,
+    BootMediaKind, DriveInfo, DriveScanResult, ExecutionScope, PartitionStyle, ProtectionMode,
+    ReleaseInfo, ThreatScanReport, UpdateCheckResult, VaccineStatus,
 };
 use crate::core::updater::{
     check_latest_release, download_and_apply_update_with_progress, progress_ratio, UpdateProgress,
@@ -106,7 +106,7 @@ struct MandatoryUpdateState {
 }
 
 enum WorkerEvent {
-    DrivesRefreshed(Vec<DriveInfo>),
+    DrivesRefreshed(DriveScanResult),
     ProtectionFinished(Result<String, String>),
     SnapshotFinished(Result<String, String>),
     VerifyFinished(Result<String, String>),
@@ -130,6 +130,7 @@ struct AppState {
     client_w: i32,
     client_h: i32,
     settings: AppSettings,
+    scope: ExecutionScope,
     drives: Vec<DriveInfo>,
     selected_idx: usize,
     user_selected_drive: bool,
@@ -269,8 +270,8 @@ fn trigger_refresh(state: &mut AppState) {
         InvalidateRect(hwnd, null(), 0);
     }
     std::thread::spawn(move || {
-        let drives = enumerate_usb_drives();
-        post_worker_event(hwnd, WorkerEvent::DrivesRefreshed(drives));
+        let res = enumerate_drives_with_scope();
+        post_worker_event(hwnd, WorkerEvent::DrivesRefreshed(res));
     });
 }
 
@@ -679,7 +680,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
 
 fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
     match ev {
-        WorkerEvent::DrivesRefreshed(drives) => {
+        WorkerEvent::DrivesRefreshed(scan_res) => {
             state.busy = false;
             state.busy_label.clear();
             let prev_letter = if state.user_selected_drive {
@@ -687,31 +688,34 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
             } else {
                 None
             };
-            state.drives = drives;
+            state.scope = scan_res.scope;
+            state.drives = scan_res.drives;
             state.selected_idx = select_preferred_drive_index(&state.drives, prev_letter);
             if state.scroll_offset >= state.drives.len() {
                 state.scroll_offset = 0;
             }
-            if let Some(sel) = state.selected_drive() {
-                if sel.running_from_this_drive && !state.user_selected_drive {
+            match state.scope {
+                ExecutionScope::ScopedToHostDisk { drive_letter } => {
+                    let kind_txt = state
+                        .selected_drive()
+                        .map(|d| d.media_kind.display_name())
+                        .unwrap_or("Harici Disk");
                     state.push_log(
                         LogTone::Info,
                         format!(
-                            "Akıllı algılama: {}:\\ ({}) üzerinden çalışıyor — otomatik seçildi.",
-                            sel.letter, sel.label
+                            "Akıllı Mod ({drive_letter}:\\ — {kind_txt}): Yalnızca uygulamanın çalıştığı disk gösteriliyor."
                         ),
                     );
-                } else {
+                }
+                ExecutionScope::SystemPcAllDrives => {
                     state.push_log(
                         LogTone::Info,
-                        format!("{} USB / Harici bölüm hazır.", state.drives.len()),
+                        format!(
+                            "Windows Modu: {} adet harici USB / HDD bölümü algılandı.",
+                            state.drives.len()
+                        ),
                     );
                 }
-            } else {
-                state.push_log(
-                    LogTone::Info,
-                    format!("{} USB / Harici bölüm hazır.", state.drives.len()),
-                );
             }
         }
         WorkerEvent::ProtectionFinished(res) => {
@@ -1395,15 +1399,24 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
     let right_w = w - right_x - pad;
 
     // Left Rail Header
+    let (rail_title, rail_col) = match state.scope {
+        ExecutionScope::ScopedToHostDisk { drive_letter } => {
+            (format!("BU DİSK ({drive_letter}:\\)"), theme::ACCENT_CYAN)
+        }
+        ExecutionScope::SystemPcAllDrives => (
+            format!("TÜM USB / HDD ({})", state.drives.len()),
+            theme::TEXT_MUTED,
+        ),
+    };
     canvas.draw_text_ellipsis(
-        &format!("DİSKLER ({})", state.drives.len()),
+        &rail_title,
         left_x as f32,
         content_top as f32,
         left_w as f32,
         scale(18, dpi) as f32,
         scalef(10.0, dpi),
         true,
-        theme::TEXT_MUTED,
+        rail_col,
         false,
         true,
     );
@@ -1542,18 +1555,10 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 true,
             );
 
-            let disk_tag = d
-                .disk_number
-                .map(|n| format!("D{n}"))
-                .unwrap_or_else(|| "USB".to_string());
+            let kind_short = d.media_kind.short_badge();
             let multi_tag = if d.is_multiboot_disk { " • M" } else { "" };
-            let host_tag = if d.running_from_this_drive {
-                " • BU DİSK"
-            } else {
-                ""
-            };
             let sub = format!(
-                "{disk_tag}{multi_tag}{host_tag} • {} • {} • {}",
+                "{kind_short}{multi_tag} • {} • {} • {}",
                 d.partition_style.display_name(),
                 d.filesystem,
                 format_bytes(d.total_bytes)
@@ -1713,23 +1718,40 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         );
 
         let txt_x = glyph_x + glyph_sz + scale(12, dpi);
-        let badge_w = scale(52, dpi);
+        let badge_w = scale(44, dpi);
+        let kind_w = scale(52, dpi);
         let badge_h = scale(18, dpi);
+        let part_x = rx + rw - scale(10, dpi) - badge_w;
+        let kind_x = part_x - scale(6, dpi) - kind_w;
+
         draw_micro_pill(
             &canvas,
-            rx + rw - scale(10, dpi) - badge_w,
+            kind_x,
+            banner_y + scale(10, dpi),
+            kind_w,
+            badge_h,
+            d.media_kind.short_badge(),
+            theme::ACCENT_CYAN_SOFT,
+            theme::ACCENT_CYAN,
+            theme::BORDER_ACTIVE,
+            scalef(9.5, dpi),
+            scalef(4.0, dpi),
+        );
+        draw_micro_pill(
+            &canvas,
+            part_x,
             banner_y + scale(10, dpi),
             badge_w,
             badge_h,
             d.partition_style.display_name(),
             theme::BG_CARD,
-            theme::ACCENT_CYAN,
+            theme::TEXT_SECONDARY,
             theme::BORDER_CARD,
             scalef(9.5, dpi),
             scalef(4.0, dpi),
         );
 
-        let txt_w = rw - (txt_x - rx) - badge_w - scale(18, dpi);
+        let txt_w = kind_x - txt_x - scale(8, dpi);
         canvas.draw_text_ellipsis(
             banner_title,
             txt_x as f32,
@@ -1764,20 +1786,20 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
             BootMediaKind::MultibootDualPartition => "Multiboot",
             BootMediaKind::EfiBootPartition => "EFI Boot",
         };
-        let disk_id = d
-            .disk_number
-            .map(|n| format!("Disk {n}"))
-            .unwrap_or_else(|| "USB".to_string());
+        let model_part = if d.hardware_model.is_empty() {
+            d.media_kind.display_name().to_string()
+        } else {
+            format!("{} ({})", d.media_kind.display_name(), d.hardware_model)
+        };
         let specs_str = format!(
-            "{}:\\ {}  •  {}  •  {}  •  {}  •  {} (Boş: {})  •  {}",
+            "{}:\\ {}  •  {}  •  {}  •  {}  •  {} (Boş: {})",
             d.letter,
             d.label,
-            disk_id,
+            model_part,
             boot_tag,
             d.filesystem,
             format_bytes(d.total_bytes),
-            format_bytes(d.free_bytes),
-            d.serial_hex()
+            format_bytes(d.free_bytes)
         );
         canvas.draw_text_ellipsis(
             &specs_str,
@@ -2462,6 +2484,7 @@ pub fn run_gui() -> Result<(), String> {
         client_w: win_w,
         client_h: win_h,
         settings,
+        scope: ExecutionScope::SystemPcAllDrives,
         drives: Vec::new(),
         selected_idx: 0,
         user_selected_drive: false,

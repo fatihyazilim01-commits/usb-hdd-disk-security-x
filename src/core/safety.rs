@@ -1,4 +1,4 @@
-use crate::core::types::{BusKind, DriveInfo, PartitionStyle, ProtectionMode};
+use crate::core::types::{BusKind, DeviceMediaKind, DriveInfo, PartitionStyle, ProtectionMode};
 
 /// GPT Basic Data Partition read-only attribute bit (bit 60).
 pub const GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY: u64 = 0x1000_0000_0000_0000;
@@ -119,6 +119,122 @@ pub fn select_preferred_drive_index(drives: &[DriveInfo], prev_letter: Option<ch
     0
 }
 
+pub fn classify_device_media_kind(
+    bus_kind: BusKind,
+    is_removable_media: bool,
+    incurs_seek_penalty: Option<bool>,
+    hardware_model: &str,
+    total_bytes: u64,
+) -> DeviceMediaKind {
+    if matches!(bus_kind, BusKind::Sd | BusKind::Mmc) {
+        return DeviceMediaKind::SdCard;
+    }
+
+    let model = hardware_model.to_ascii_lowercase();
+    const FLASH_KEYWORDS: &[&str] = &[
+        "flash",
+        "thumb",
+        "cruzer",
+        "datatraveler",
+        "ultra fit",
+        "ultra flair",
+        "ultra luxe",
+        "bar plus",
+        "fit plus",
+        "jetflash",
+        "jumpdrive",
+        "pendrive",
+        "usb disk",
+        "udisk",
+        "general udisk",
+        "mass storage",
+        "sandisk ultra",
+        "kioxia",
+        "transmemory",
+    ];
+    if FLASH_KEYWORDS.iter().any(|k| model.contains(k)) {
+        return DeviceMediaKind::UsbFlash;
+    }
+
+    const SSD_KEYWORDS: &[&str] = &[
+        "ssd",
+        "pssd",
+        "nvme",
+        "solid state",
+        "extreme portable",
+        "samsung t5",
+        "samsung t7",
+        "samsung t9",
+        "crucial x6",
+        "crucial x8",
+        "crucial x9",
+        "my passport ssd",
+    ];
+    if SSD_KEYWORDS.iter().any(|k| model.contains(k)) {
+        return DeviceMediaKind::ExternalSsd;
+    }
+
+    const HDD_KEYWORDS: &[&str] = &[
+        "hdd",
+        "elements",
+        "my passport",
+        "expansion",
+        "backup plus",
+        "canvio",
+        "touro",
+        "storejet",
+        "hd710",
+        "hv620",
+        "external usb",
+        "st1000",
+        "st2000",
+        "st4000",
+        "wd10",
+        "wd20",
+        "mq01",
+        "mq04",
+    ];
+    if HDD_KEYWORDS.iter().any(|k| model.contains(k)) {
+        return DeviceMediaKind::ExternalHdd;
+    }
+
+    if is_removable_media {
+        return DeviceMediaKind::UsbFlash;
+    }
+
+    if let Some(has_seek) = incurs_seek_penalty {
+        if has_seek {
+            return DeviceMediaKind::ExternalHdd;
+        }
+        return if total_bytes > 0 && total_bytes <= 256u64 * 1024 * 1024 * 1024 {
+            DeviceMediaKind::UsbFlash
+        } else {
+            DeviceMediaKind::ExternalSsd
+        };
+    }
+
+    if total_bytes > 0 && total_bytes <= 128u64 * 1024 * 1024 * 1024 {
+        DeviceMediaKind::UsbFlash
+    } else if total_bytes > 0 {
+        DeviceMediaKind::ExternalHdd
+    } else {
+        DeviceMediaKind::UnknownExternal
+    }
+}
+
+pub fn filter_drives_for_execution_scope(
+    drives: Vec<DriveInfo>,
+    running_from_external_drive: bool,
+) -> Vec<DriveInfo> {
+    if !running_from_external_drive {
+        return drives;
+    }
+    drives
+        .into_iter()
+        .filter(|d| d.running_from_this_drive || d.same_disk_as_running_exe)
+        .collect()
+}
+
 /// Sets or clears bit 60 (`GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY`) while preserving all other 63 bits.
 pub fn toggle_gpt_readonly_bit(attrs: u64, enable: bool) -> u64 {
     if enable {
@@ -185,6 +301,9 @@ mod tests {
             total_bytes: 32_000_000_000,
             free_bytes: 12_000_000_000,
             bus_kind: BusKind::Usb,
+            media_kind: DeviceMediaKind::UsbFlash,
+            hardware_model: "SanDisk Ultra".to_string(),
+            incurs_seek_penalty: Some(false),
             is_removable: true,
             is_system_drive: false,
             same_disk_as_system: false,
@@ -328,5 +447,87 @@ mod tests {
         assert_eq!(select_preferred_drive_index(&list, None), 1);
         assert_eq!(select_preferred_drive_index(&list, Some('E')), 0);
         assert_eq!(select_preferred_drive_index(&list, Some('Z')), 1);
+    }
+
+    #[test]
+    fn classifies_ntfs_usb_flash_vs_external_hdd_vs_ssd_smartly() {
+        // NTFS-formatted 64 GB USB Flash reported as removable media with no seek penalty info
+        assert_eq!(
+            classify_device_media_kind(
+                BusKind::Usb,
+                true,
+                None,
+                "Kingston DataTraveler 3.0",
+                64u64 * 1024 * 1024 * 1024
+            ),
+            DeviceMediaKind::UsbFlash
+        );
+        // Fixed-bit NTFS USB Flash (e.g., Windows To Go / removable=false) with no seek penalty & 64 GB
+        assert_eq!(
+            classify_device_media_kind(
+                BusKind::Usb,
+                false,
+                Some(false),
+                "Generic Mass Storage",
+                64u64 * 1024 * 1024 * 1024
+            ),
+            DeviceMediaKind::UsbFlash
+        );
+        // 1 TB spinning external HDD
+        assert_eq!(
+            classify_device_media_kind(
+                BusKind::Usb,
+                false,
+                Some(true),
+                "WD Elements 2621",
+                1000u64 * 1024 * 1024 * 1024
+            ),
+            DeviceMediaKind::ExternalHdd
+        );
+        // 1 TB Portable SSD
+        assert_eq!(
+            classify_device_media_kind(
+                BusKind::Usb,
+                false,
+                Some(false),
+                "Samsung PSSD T7",
+                1000u64 * 1024 * 1024 * 1024
+            ),
+            DeviceMediaKind::ExternalSsd
+        );
+        assert_eq!(
+            classify_device_media_kind(BusKind::Sd, true, None, "SDHC", 32u64 * 1024 * 1024 * 1024),
+            DeviceMediaKind::SdCard
+        );
+    }
+
+    #[test]
+    fn filter_drives_for_execution_scope_isolates_host_usb_and_multiboot_siblings_only() {
+        let mut host_p1 = sample_usb_gpt();
+        host_p1.letter = 'E';
+        host_p1.disk_number = Some(2);
+        host_p1.running_from_this_drive = true;
+        host_p1.same_disk_as_running_exe = true;
+
+        let mut host_p2 = sample_usb_gpt();
+        host_p2.letter = 'F';
+        host_p2.disk_number = Some(2);
+        host_p2.running_from_this_drive = false;
+        host_p2.same_disk_as_running_exe = true;
+
+        let mut other_usb = sample_usb_gpt();
+        other_usb.letter = 'G';
+        other_usb.disk_number = Some(3);
+        other_usb.running_from_this_drive = false;
+        other_usb.same_disk_as_running_exe = false;
+
+        let all = vec![host_p1, host_p2, other_usb];
+        let pc_mode = filter_drives_for_execution_scope(all.clone(), false);
+        assert_eq!(pc_mode.len(), 3);
+
+        let scoped = filter_drives_for_execution_scope(all, true);
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(scoped[0].letter, 'E');
+        assert_eq!(scoped[1].letter, 'F');
     }
 }
