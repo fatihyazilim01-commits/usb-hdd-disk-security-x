@@ -26,6 +26,7 @@ pub struct AppSettings {
     pub enable_manifest_on_protect: bool,
     #[serde(default = "default_true")]
     pub enable_ui_sounds: bool,
+    pub dev_music_path: Option<String>,
     pub theme: crate::ui::theme::ThemeId,
 }
 
@@ -39,6 +40,7 @@ impl Default for AppSettings {
             enable_ntfs_acl_on_protect: true,
             enable_manifest_on_protect: false,
             enable_ui_sounds: true,
+            dev_music_path: None,
             theme: crate::ui::theme::ThemeId::MidnightCyan,
         }
     }

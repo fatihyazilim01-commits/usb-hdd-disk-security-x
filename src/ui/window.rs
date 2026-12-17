@@ -23,6 +23,7 @@ use crate::core::vaccine::{
 };
 use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_info, show_warn};
 use crate::ui::graphics::{GdiplusGuard, GpCanvas, OrbVisualState};
+use crate::ui::music::{self, MusicSourceKind, DEV_MUSIC_YT_TITLE, DEV_MUSIC_YT_URL};
 use crate::ui::qr::{easter_egg_qr, EASTER_EGG_URL, GITHUB_PROFILE_URL};
 use crate::ui::sound;
 use crate::ui::theme::{self, scale, scalef, ThemeId};
@@ -117,6 +118,9 @@ enum ActionId {
     ToggleSound,
     OpenGithubProfile,
     OpenEasterEgg,
+    ToggleDevMusic,
+    PickDevMusicFile,
+    OpenDevMusicUrl,
     RetryMandatoryUpdate,
     ExitApp,
     SelectDrive(usize),
@@ -211,6 +215,7 @@ struct AppState {
     acl_switch_pos: f32,
     last_tooltip_tab: Option<NavTab>,
     tooltip_alpha: f32,
+    music_user_paused: bool,
 }
 
 impl AppState {
@@ -550,6 +555,11 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let _ = save_settings(&state.settings);
             if state.settings.enable_ui_sounds {
                 sound::play_click();
+                if state.active_tab == NavTab::Developer && !state.music_user_paused {
+                    let _ = music::start_or_resume(state.settings.dev_music_path.as_deref());
+                }
+            } else {
+                music::pause();
             }
             state.push_log(
                 LogTone::Info,
@@ -602,11 +612,19 @@ fn handle_action(state: &mut AppState, action: ActionId) {
     match action {
         ActionId::SwitchTab(tab) => {
             if state.active_tab != tab {
+                let prev_tab = state.active_tab;
                 if state.settings.enable_ui_sounds {
                     sound::play_tab_switch();
                 }
                 state.active_tab = tab;
                 state.tab_anim = 0.0;
+                if tab == NavTab::Developer {
+                    if state.settings.enable_ui_sounds && !state.music_user_paused {
+                        let _ = music::start_or_resume(state.settings.dev_music_path.as_deref());
+                    }
+                } else if prev_tab == NavTab::Developer {
+                    music::pause();
+                }
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
             }
         }
@@ -615,6 +633,9 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 state.selected_idx = idx;
                 state.user_selected_drive = true;
                 if state.active_tab != NavTab::Protect {
+                    if state.active_tab == NavTab::Developer {
+                        music::pause();
+                    }
                     state.active_tab = NavTab::Protect;
                     state.tab_anim = 0.0;
                 }
@@ -1177,6 +1198,50 @@ fn handle_action(state: &mut AppState, action: ActionId) {
         ActionId::OpenEasterEgg => {
             open_url_in_browser(EASTER_EGG_URL);
             state.push_log(LogTone::Info, "Sürpriz geliştirici mesajı tarayıcıda açıldı :D");
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
+        ActionId::ToggleDevMusic => {
+            if music::is_playing() {
+                music::pause();
+                state.music_user_paused = true;
+            } else {
+                state.music_user_paused = false;
+                if let Err(e) = music::start_or_resume(state.settings.dev_music_path.as_deref()) {
+                    state.push_log(LogTone::Warn, e);
+                }
+            }
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
+        ActionId::PickDevMusicFile => {
+            if let Some(path) = music::pick_audio_file_dialog(state.hwnd) {
+                state.settings.dev_music_path = Some(path.clone());
+                let _ = save_settings(&state.settings);
+                state.music_user_paused = false;
+                music::stop_and_close();
+                match music::start_or_resume(state.settings.dev_music_path.as_deref()) {
+                    Ok(MusicSourceKind::LocalFile(name)) => {
+                        state.push_log(
+                            LogTone::Success,
+                            format!("Geliştirici müziği yüklendi: {name}"),
+                        );
+                    }
+                    Ok(MusicSourceKind::BuiltinSynth) => {}
+                    Err(e) => {
+                        state.push_log(LogTone::Error, e.clone());
+                        show_warn(state.hwnd, "Müzik Çalma Hatası", &e);
+                    }
+                }
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
+            }
+        }
+        ActionId::OpenDevMusicUrl => {
+            music::pause();
+            state.music_user_paused = true;
+            open_url_in_browser(DEV_MUSIC_YT_URL);
+            state.push_log(
+                LogTone::Info,
+                format!("{DEV_MUSIC_YT_TITLE} YouTube Music üzerinde açıldı."),
+            );
             unsafe { InvalidateRect(state.hwnd, null(), 0) };
         }
         ActionId::RetryMandatoryUpdate
@@ -3292,20 +3357,20 @@ fn render_tab_developer(
     canvas: &GpCanvas,
     w: i32,
     top: i32,
-    _bottom: i32,
+    bottom: i32,
     pad: i32,
     y_slide: i32,
 ) {
     let dpi = state.dpi;
     let pal = theme::p();
-    let hdr_y = top + y_slide + scale(10, dpi);
+    let hdr_y = top + y_slide + scale(6, dpi);
     canvas.draw_text_display(
         "GELİŞTİRİCİ & HAKKINDA",
         pad as f32,
         hdr_y as f32,
         (w - pad * 2) as f32,
-        scale(22, dpi) as f32,
-        scalef(12.0, dpi),
+        scale(20, dpi) as f32,
+        scalef(11.5, dpi),
         true,
         pal.text_secondary,
         false,
@@ -3313,8 +3378,8 @@ fn render_tab_developer(
     );
 
     let card_w = w - pad * 2;
-    let hero_y = hdr_y + scale(28, dpi);
-    let hero_h = scale(186, dpi);
+    let hero_y = hdr_y + scale(24, dpi);
+    let hero_h = scale(170, dpi);
 
     // Card 1: Decorated Developer Showcase ("Fatih Akçakaya")
     canvas.fill_round_rect(
@@ -3334,22 +3399,21 @@ fn render_tab_developer(
         theme::with_alpha(pal.accent_cyan, 110),
         1.25,
     );
-    // Glowing top accent ribbon
     canvas.fill_round_rect_gradient(
         (pad + scale(18, dpi)) as f32,
         hero_y as f32,
         (card_w - scale(36, dpi)) as f32,
-        scalef(3.5, dpi),
-        2.0,
+        scalef(3.2, dpi),
+        1.6,
         pal.grad_cyan_top,
         pal.grad_cyan_bot,
     );
 
     // Left: Pulsing Crown Emblem + Orbiting Arc
     let pulse = 0.5 + 0.5 * (state.anim_time * 2.5).sin();
-    let badge_r = scalef(26.0, dpi);
-    let badge_cx = (pad + scale(46, dpi)) as f32;
-    let badge_cy = (hero_y + scale(52, dpi)) as f32;
+    let badge_r = scalef(24.0, dpi);
+    let badge_cx = (pad + scale(44, dpi)) as f32;
+    let badge_cy = (hero_y + scale(47, dpi)) as f32;
     canvas.draw_dev_crown_badge(badge_cx, badge_cy, badge_r, pulse);
     canvas.draw_arc_round(
         badge_cx - badge_r * 1.18,
@@ -3362,26 +3426,25 @@ fn render_tab_developer(
         1.6,
     );
 
-    // Right of badge: Role pill + Bold Developer Name + Underline Glow + Subtitle
-    let tx = pad + scale(88, dpi);
+    let tx = pad + scale(84, dpi);
     let text_w = pad + card_w - scale(14, dpi) - tx;
-    let role_w = scale(172, dpi);
-    let role_h = scale(19, dpi);
+    let role_w = scale(170, dpi);
+    let role_h = scale(18, dpi);
     canvas.fill_round_rect(
         tx as f32,
-        (hero_y + scale(16, dpi)) as f32,
+        (hero_y + scale(12, dpi)) as f32,
         role_w as f32,
         role_h as f32,
-        scalef(9.5, dpi),
+        scalef(9.0, dpi),
         pal.accent_cyan_soft,
     );
     canvas.draw_text_display(
         "KURUCU & BAŞ GELİŞTİRİCİ",
         tx as f32,
-        (hero_y + scale(16, dpi)) as f32,
+        (hero_y + scale(12, dpi)) as f32,
         role_w as f32,
         role_h as f32,
-        scalef(9.5, dpi),
+        scalef(9.0, dpi),
         true,
         pal.accent_cyan,
         true,
@@ -3391,10 +3454,10 @@ fn render_tab_developer(
     canvas.draw_text_display(
         "Fatih Akçakaya",
         tx as f32,
-        (hero_y + scale(39, dpi)) as f32,
+        (hero_y + scale(33, dpi)) as f32,
         text_w as f32,
-        scale(28, dpi) as f32,
-        scalef(20.0, dpi),
+        scale(26, dpi) as f32,
+        scalef(19.5, dpi),
         true,
         pal.text_primary,
         false,
@@ -3402,29 +3465,28 @@ fn render_tab_developer(
     );
     canvas.fill_round_rect_gradient(
         tx as f32,
-        (hero_y + scale(68, dpi)) as f32,
+        (hero_y + scale(61, dpi)) as f32,
         scale(132, dpi) as f32,
-        scalef(2.4, dpi),
-        1.2,
+        scalef(2.2, dpi),
+        1.1,
         pal.grad_cyan_top,
         pal.grad_amber_top,
     );
     canvas.draw_text_ellipsis(
         "Sistem Güvenliği • Windows Çekirdek & Disk Mimarisi",
         tx as f32,
-        (hero_y + scale(75, dpi)) as f32,
+        (hero_y + scale(67, dpi)) as f32,
         text_w as f32,
         scale(18, dpi) as f32,
-        scalef(11.0, dpi),
+        scalef(10.8, dpi),
         false,
         pal.text_secondary,
         false,
         true,
     );
 
-    // 3 Decorated Tech Stack Chips
-    let chip_y = hero_y + scale(104, dpi);
-    let chip_h = scale(24, dpi);
+    let chip_y = hero_y + scale(94, dpi);
+    let chip_h = scale(23, dpi);
     let chip_gap = scale(8, dpi);
     let chip_w = (card_w - scale(28, dpi) - chip_gap * 2) / 3;
     let ver_chip = format!("Sürüm v{APP_VERSION}");
@@ -3454,7 +3516,7 @@ fn render_tab_developer(
             chip_y as f32,
             (chip_w - 8) as f32,
             chip_h as f32,
-            scalef(10.0, dpi),
+            scalef(9.8, dpi),
             true,
             pal.text_primary,
             true,
@@ -3462,8 +3524,7 @@ fn render_tab_developer(
         );
     }
 
-    // Hero footer separator + GitHub button
-    let foot_y = hero_y + scale(138, dpi);
+    let foot_y = hero_y + scale(126, dpi);
     canvas.fill_rect(
         (pad + scale(14, dpi)) as f32,
         foot_y as f32,
@@ -3471,14 +3532,14 @@ fn render_tab_developer(
         1.0,
         pal.border_subtle,
     );
-    let gh_w = scale(116, dpi);
-    let gh_h = scale(29, dpi);
+    let gh_w = scale(112, dpi);
+    let gh_h = scale(27, dpi);
     let gh_x = pad + card_w - scale(14, dpi) - gh_w;
-    let gh_y = foot_y + scale(10, dpi);
+    let gh_y = foot_y + scale(8, dpi);
     canvas.draw_text_ellipsis(
         "Sıfır telemetri • %100 yerli mühendislik",
         (pad + scale(14, dpi)) as f32,
-        (gh_y + scale(5, dpi)) as f32,
+        (gh_y + scale(4, dpi)) as f32,
         (gh_x - pad - scale(22, dpi)) as f32,
         scale(18, dpi) as f32,
         scalef(10.5, dpi),
@@ -3507,8 +3568,8 @@ fn render_tab_developer(
     );
 
     // Card 2: Surprise Scannable QR Code Card
-    let qr_card_y = hero_y + hero_h + scale(12, dpi);
-    let qr_card_h = scale(162, dpi);
+    let qr_card_y = hero_y + hero_h + scale(9, dpi);
+    let qr_card_h = scale(146, dpi);
     let qr_hovered = state.hovered_action == Some(ActionId::OpenEasterEgg);
     canvas.fill_round_rect(
         pad as f32,
@@ -3532,15 +3593,15 @@ fn render_tab_developer(
         if qr_hovered { 1.3 } else { 1.0 },
     );
 
-    let qr_box = scale(136, dpi);
-    let qr_x = pad + scale(13, dpi);
+    let qr_box = scale(124, dpi);
+    let qr_x = pad + scale(12, dpi);
     let qr_y = qr_card_y + (qr_card_h - qr_box) / 2;
     canvas.fill_round_rect(
         qr_x as f32,
         qr_y as f32,
         qr_box as f32,
         qr_box as f32,
-        scalef(10.0, dpi),
+        scalef(9.0, dpi),
         0xFFFF_FFFF,
     );
     if qr_hovered {
@@ -3549,14 +3610,14 @@ fn render_tab_developer(
             qr_y as f32,
             qr_box as f32,
             qr_box as f32,
-            scalef(10.0, dpi),
+            scalef(9.0, dpi),
             pal.border_active,
             2.0,
         );
     }
 
     let qr = easter_egg_qr();
-    let inner = qr_box - scale(18, dpi);
+    let inner = qr_box - scale(16, dpi);
     let mod_px = (inner / (qr.width.max(1) as i32)).max(2);
     let qr_draw_sz = mod_px * (qr.width as i32);
     let q_ox = qr_x + (qr_box - qr_draw_sz) / 2;
@@ -3583,26 +3644,25 @@ fn render_tab_developer(
         enabled: true,
     });
 
-    // Right side description & launch button
-    let info_x = qr_x + qr_box + scale(16, dpi);
+    let info_x = qr_x + qr_box + scale(14, dpi);
     let info_w = pad + card_w - scale(14, dpi) - info_x;
-    let tag_w = scale(122, dpi);
-    let tag_h = scale(20, dpi);
+    let tag_w = scale(118, dpi);
+    let tag_h = scale(19, dpi);
     canvas.fill_round_rect(
         info_x as f32,
-        (qr_card_y + scale(18, dpi)) as f32,
+        (qr_card_y + scale(13, dpi)) as f32,
         tag_w as f32,
         tag_h as f32,
-        scalef(10.0, dpi),
+        scalef(9.5, dpi),
         pal.status_wait_bg,
     );
     canvas.draw_text_display(
         "SÜRPRİZ KAREKOD",
         info_x as f32,
-        (qr_card_y + scale(18, dpi)) as f32,
+        (qr_card_y + scale(13, dpi)) as f32,
         tag_w as f32,
         tag_h as f32,
-        scalef(9.5, dpi),
+        scalef(9.0, dpi),
         true,
         pal.warn_amber,
         true,
@@ -3612,10 +3672,10 @@ fn render_tab_developer(
     canvas.draw_text_display(
         "Geliştiriciden Özel Mesaj :D",
         info_x as f32,
-        (qr_card_y + scale(44, dpi)) as f32,
+        (qr_card_y + scale(36, dpi)) as f32,
         info_w as f32,
-        scale(22, dpi) as f32,
-        scalef(13.5, dpi),
+        scale(21, dpi) as f32,
+        scalef(13.0, dpi),
         true,
         pal.text_primary,
         false,
@@ -3624,10 +3684,10 @@ fn render_tab_developer(
     canvas.draw_text_ellipsis(
         "Telefon kamerasıyla okut veya karekoda tıkla!",
         info_x as f32,
-        (qr_card_y + scale(70, dpi)) as f32,
+        (qr_card_y + scale(60, dpi)) as f32,
         info_w as f32,
-        scale(18, dpi) as f32,
-        scalef(11.0, dpi),
+        scale(17, dpi) as f32,
+        scalef(10.8, dpi),
         false,
         pal.text_secondary,
         false,
@@ -3636,24 +3696,24 @@ fn render_tab_developer(
     canvas.draw_text_ellipsis(
         "Açılan sürprizden geliştirici sorumlu değildir :)",
         info_x as f32,
-        (qr_card_y + scale(89, dpi)) as f32,
+        (qr_card_y + scale(78, dpi)) as f32,
         info_w as f32,
-        scale(18, dpi) as f32,
-        scalef(10.5, dpi),
+        scale(17, dpi) as f32,
+        scalef(10.2, dpi),
         false,
         pal.text_muted,
         false,
         true,
     );
 
-    let open_w = scale(136, dpi);
-    let open_h = scale(31, dpi);
+    let open_w = scale(130, dpi);
+    let open_h = scale(29, dpi);
     draw_pill_btn(
         canvas,
         &mut state.hitboxes,
         state.hovered_action,
         info_x,
-        qr_card_y + scale(116, dpi),
+        qr_card_y + scale(104, dpi),
         open_w,
         open_h,
         "Tarayıcıda Aç",
@@ -3663,8 +3723,168 @@ fn render_tab_developer(
         pal.accent_cyan,
         pal.border_active,
         true,
+        scalef(10.8, dpi),
+        scalef(7.5, dpi),
+    );
+
+    // Card 3: Bottom Music Player & Animated Equalizer Visualizer (anchored at bottom)
+    let mus_h = scale(74, dpi);
+    let mus_y = (bottom - mus_h - scale(8, dpi)).max(qr_card_y + qr_card_h + scale(9, dpi));
+    let playing = music::is_playing();
+    let mus_border = if playing {
+        theme::with_alpha(pal.accent_cyan, (120.0 + 90.0 * pulse) as u8)
+    } else {
+        pal.border_subtle
+    };
+    canvas.fill_round_rect(
+        pad as f32,
+        mus_y as f32,
+        card_w as f32,
+        mus_h as f32,
         scalef(11.0, dpi),
-        scalef(8.0, dpi),
+        pal.bg_card,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        mus_y as f32,
+        card_w as f32,
+        mus_h as f32,
+        scalef(11.0, dpi),
+        mus_border,
+        if playing { 1.25 } else { 1.0 },
+    );
+
+    let pb_sz = scale(40, dpi);
+    let pb_x = pad + scale(12, dpi);
+    let pb_y = mus_y + (mus_h - pb_sz) / 2;
+    let pb_hov = state.hovered_action == Some(ActionId::ToggleDevMusic);
+    let pb_bg = if playing {
+        if pb_hov { pal.cta_sky_hover } else { pal.accent_cyan }
+    } else if pb_hov {
+        pal.btn_sec_hover
+    } else {
+        pal.btn_sec_bg
+    };
+    canvas.fill_round_rect(
+        pb_x as f32,
+        pb_y as f32,
+        pb_sz as f32,
+        pb_sz as f32,
+        scalef(10.0, dpi),
+        pb_bg,
+    );
+    canvas.draw_round_rect(
+        pb_x as f32,
+        pb_y as f32,
+        pb_sz as f32,
+        pb_sz as f32,
+        scalef(10.0, dpi),
+        if playing { pal.border_active } else { pal.border_card },
+        1.0,
+    );
+    canvas.draw_play_pause_icon(
+        pb_x as f32 + pb_sz as f32 * 0.5,
+        pb_y as f32 + pb_sz as f32 * 0.5,
+        scalef(16.0, dpi),
+        playing,
+        if playing { pal.text_dark } else { pal.text_primary },
+    );
+    state.hitboxes.push(HitBox {
+        x: pb_x,
+        y: pb_y,
+        w: pb_sz,
+        h: pb_sz,
+        action: ActionId::ToggleDevMusic,
+        enabled: true,
+    });
+
+    let yt_w = scale(38, dpi);
+    let mp3_w = scale(46, dpi);
+    let abtn_h = scale(28, dpi);
+    let abtn_y = mus_y + (mus_h - abtn_h) / 2;
+    let yt_x = pad + card_w - scale(12, dpi) - yt_w;
+    let mp3_x = yt_x - scale(6, dpi) - mp3_w;
+
+    draw_pill_btn(
+        canvas,
+        &mut state.hitboxes,
+        state.hovered_action,
+        mp3_x,
+        abtn_y,
+        mp3_w,
+        abtn_h,
+        "MP3",
+        ActionId::PickDevMusicFile,
+        pal.btn_sec_bg,
+        pal.btn_sec_hover,
+        pal.text_primary,
+        pal.border_card,
+        true,
+        scalef(10.0, dpi),
+        scalef(7.0, dpi),
+    );
+    draw_pill_btn(
+        canvas,
+        &mut state.hitboxes,
+        state.hovered_action,
+        yt_x,
+        abtn_y,
+        yt_w,
+        abtn_h,
+        "YT",
+        ActionId::OpenDevMusicUrl,
+        pal.btn_sec_bg,
+        pal.btn_sec_hover,
+        pal.warn_amber,
+        pal.border_card,
+        true,
+        scalef(10.0, dpi),
+        scalef(7.0, dpi),
+    );
+
+    let mid_x = pb_x + pb_sz + scale(12, dpi);
+    let mid_w = (mp3_x - scale(10, dpi) - mid_x).max(scale(80, dpi));
+    let (track_title, src_tag) = match music::current_source() {
+        Some(MusicSourceKind::LocalFile(name)) => (name, if playing { "Çalıyor • Yerel MP3" } else { "Yerel MP3" }),
+        Some(MusicSourceKind::BuiltinSynth) | None => (
+            DEV_MUSIC_YT_TITLE.to_string(),
+            if playing { "Çalıyor • Dahili Synth" } else { "Duraklatıldı" },
+        ),
+    };
+    let status_w = scale(118, dpi);
+    let title_w = (mid_w - status_w - scale(4, dpi)).max(scale(60, dpi));
+    canvas.draw_text_ellipsis(
+        &track_title,
+        mid_x as f32,
+        (mus_y + scale(9, dpi)) as f32,
+        title_w as f32,
+        scale(18, dpi) as f32,
+        scalef(11.5, dpi),
+        true,
+        pal.text_primary,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        src_tag,
+        (mid_x + title_w + scale(4, dpi)) as f32,
+        (mus_y + scale(10, dpi)) as f32,
+        status_w as f32,
+        scale(17, dpi) as f32,
+        scalef(9.5, dpi),
+        false,
+        if playing { pal.accent_cyan } else { pal.text_muted },
+        false,
+        true,
+    );
+
+    canvas.draw_music_visualizer(
+        mid_x as f32,
+        (mus_y + scale(33, dpi)) as f32,
+        mid_w as f32,
+        scale(30, dpi) as f32,
+        state.anim_time,
+        playing,
     );
 }
 
@@ -4324,6 +4544,7 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_DESTROY => {
+            music::stop_and_close();
             KillTimer(hwnd, TIMER_ANIM_ID);
             PostQuitMessage(0);
             0
@@ -4430,6 +4651,7 @@ pub fn run_gui() -> Result<(), String> {
         acl_switch_pos: init_acl_pos,
         last_tooltip_tab: None,
         tooltip_alpha: 0.0,
+        music_user_paused: false,
     });
 
     let title_w = to_wide_null(APP_NAME);

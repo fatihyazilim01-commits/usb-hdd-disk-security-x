@@ -904,6 +904,102 @@ impl GpCanvas {
         }
     }
 
+    pub fn draw_play_pause_icon(&self, cx: f32, cy: f32, sz: f32, playing: bool, argb: u32) {
+        if playing {
+            let bar_w = (sz * 0.22).max(2.2);
+            let bar_h = sz * 0.72;
+            let gap = sz * 0.16;
+            self.fill_round_rect(
+                cx - gap * 0.5 - bar_w,
+                cy - bar_h * 0.5,
+                bar_w,
+                bar_h,
+                bar_w * 0.4,
+                argb,
+            );
+            self.fill_round_rect(
+                cx + gap * 0.5,
+                cy - bar_h * 0.5,
+                bar_w,
+                bar_h,
+                bar_w * 0.4,
+                argb,
+            );
+        } else {
+            let rx = sz * 0.38;
+            let ry = sz * 0.42;
+            unsafe {
+                let mut path: *mut GpPath = null_mut();
+                if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
+                    GdipAddPathLine(path, cx - rx * 0.72, cy - ry, cx + rx, cy);
+                    GdipAddPathLine(path, cx + rx, cy, cx - rx * 0.72, cy + ry);
+                    GdipClosePathFigure(path);
+                    let mut brush: *mut GpSolidFill = null_mut();
+                    if GdipCreateSolidFill(argb, &mut brush) == 0 && !brush.is_null() {
+                        GdipFillPath(self.graphics, brush as *mut GpBrush, path);
+                        GdipDeleteBrush(brush as *mut GpBrush);
+                    }
+                    GdipDeletePath(path);
+                }
+            }
+        }
+    }
+
+    pub fn draw_music_visualizer(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        anim_time: f32,
+        playing: bool,
+    ) {
+        const BARS: usize = 22;
+        if w <= 12.0 || h <= 6.0 {
+            return;
+        }
+        let pal = theme::p();
+        let slot = w / BARS as f32;
+        let bar_w = (slot * 0.58).max(2.5);
+        let beat = anim_time * std::f32::consts::TAU * 2.0; // 120 BPM pulse
+        let bottom = y + h;
+
+        for i in 0..BARS {
+            let fi = i as f32;
+            let center_dist = ((fi / (BARS - 1) as f32) - 0.5).abs() * 2.0;
+            let env = 1.0 - center_dist * 0.42;
+            let level = if playing {
+                let w1 = 0.5 + 0.5 * (beat + fi * 0.62).sin();
+                let w2 = 0.5 + 0.5 * (beat * 1.5 - fi * 0.91).cos();
+                let w3 = 0.5 + 0.5 * (beat * 0.75 + fi * 1.35).sin();
+                (0.18 + (0.46 * w1 + 0.34 * w2 + 0.20 * w3) * 0.80 * env).clamp(0.14, 1.0)
+            } else {
+                0.15 + 0.04 * (fi * 0.8).sin().abs()
+            };
+
+            let bh = (h * level).max(3.0);
+            let bx = x + fi * slot + (slot - bar_w) * 0.5;
+            let by = bottom - bh;
+
+            if playing {
+                let bar_col = lerp_argb(pal.grad_cyan_bot, pal.grad_cyan_top, level);
+                self.fill_round_rect(bx, by, bar_w, bh, bar_w * 0.45, bar_col);
+                let cap_y = (by - 3.2).max(y);
+                let cap_col = if level > 0.78 { pal.warn_amber } else { pal.accent_cyan };
+                self.fill_round_rect(bx, cap_y, bar_w, 2.0, 1.0, cap_col);
+            } else {
+                self.fill_round_rect(
+                    bx,
+                    by,
+                    bar_w,
+                    bh,
+                    bar_w * 0.45,
+                    with_alpha(pal.text_muted, 115),
+                );
+            }
+        }
+    }
+
     pub fn draw_tooltip_pill(&self, cx: f32, bottom_y: f32, label: &str, alpha_01: f32, dpi: u32) {
         let a = alpha_01.clamp(0.0, 1.0);
         if a <= 0.02 || label.is_empty() {
