@@ -319,6 +319,7 @@ mod tests {
             has_manifest: false,
             has_autorun_vaccine: false,
             ntfs_acl_locked: false,
+            has_drive_pin: false,
             disk_partition_count: 1,
             disk_partitions: Vec::new(),
             is_multiboot_disk: false,

@@ -3,7 +3,10 @@ use crate::core::disk::{
     enumerate_drives_with_scope, set_drive_protection, set_whole_disk_protection,
 };
 use crate::core::integrity::{create_and_save_manifest, verify_manifest};
-use crate::core::pin::{generate_salt_hex, hash_pin, verify_pin};
+use crate::core::pin::{
+    drive_pin_exists, exe_pin_path, remove_drive_pin, resolve_effective_pin_from_paths,
+    write_drive_pin, EffectivePin, PinRecord, PinSource,
+};
 use crate::core::safety::{
     classify_protection_mode, collect_sibling_lockable_drives, select_preferred_drive_index,
 };
@@ -375,34 +378,82 @@ fn start_mandatory_update(state: &mut AppState, rel: ReleaseInfo) {
     });
 }
 
-fn verify_pin_if_configured(state: &AppState) -> bool {
-    if !state.settings.has_pin() {
-        return true;
+fn collect_target_drive_roots(state: &AppState, target: Option<&DriveInfo>) -> Vec<(char, String)> {
+    let Some(drv) = target else {
+        return Vec::new();
+    };
+    let mut roots = vec![(drv.letter, drv.root_path.clone())];
+    for sib in collect_sibling_lockable_drives(&state.drives, drv) {
+        if !roots.iter().any(|(l, _)| *l == sib.letter) {
+            roots.push((sib.letter, sib.root_path));
+        }
     }
-    let Some(salt) = state.settings.pin_salt_hex.as_deref() else {
-        return true;
-    };
-    let Some(expected) = state.settings.pin_hash_hex.as_deref() else {
-        return true;
-    };
-    let Some(entered) = prompt_single_input(
-        state.hwnd,
-        "Yönetici PIN — USB HDD DISK SECURITY X",
-        "Kilidi açmak için Yönetici PIN kodunu girin:",
-        "",
-        true,
-    ) else {
-        return false;
-    };
-    if verify_pin(&entered, salt, expected) {
-        true
-    } else {
-        show_warn(
-            state.hwnd,
-            "Hatalı PIN",
-            "Girdiğiniz PIN kodu yanlış. Koruma kaldırılmadı.",
-        );
-        false
+    roots
+}
+
+fn resolve_current_effective_pin(state: &AppState) -> EffectivePin {
+    let owned_roots = collect_target_drive_roots(state, state.selected_drive());
+    let borrowed: Vec<(char, &str)> = owned_roots
+        .iter()
+        .map(|(l, r)| (*l, r.as_str()))
+        .collect();
+    let exe_pin = exe_pin_path();
+    let local_pin = state.settings.local_pin_record();
+    resolve_effective_pin_from_paths(&borrowed, exe_pin.as_deref(), local_pin.as_ref())
+}
+
+fn verify_pin_if_configured(state: &AppState) -> bool {
+    match resolve_current_effective_pin(state) {
+        EffectivePin::None => true,
+        EffectivePin::Corrupted { source, detail } => {
+            let src_label = match source {
+                PinSource::DriveEmbedded(l) => {
+                    format!("{l}:\\ sürücüsündeki taşınabilir PIN dosyası")
+                }
+                PinSource::ExeDirectory => {
+                    "Uygulama klasöründeki taşınabilir PIN dosyası".to_string()
+                }
+                PinSource::LocalPc => "Bu bilgisayardaki yerel PIN ayarı".to_string(),
+            };
+            show_warn(
+                state.hwnd,
+                "PIN Kaydı Bozuk (Güvenlik Kilidi)",
+                &format!(
+                    "{src_label} bozuk veya değiştirilmiş olduğu için güvenlik gereği kilit açılamıyor.\n\nDetay: {detail}"
+                ),
+            );
+            false
+        }
+        EffectivePin::Active { record, source } => {
+            let prompt_msg = match source {
+                PinSource::DriveEmbedded(letter) => format!(
+                    "{letter}:\\ sürücüsüne gömülü Taşınabilir Yönetici PIN kodunu girin:"
+                ),
+                PinSource::ExeDirectory => {
+                    "Uygulama yanındaki Taşınabilir Yönetici PIN kodunu girin:".to_string()
+                }
+                PinSource::LocalPc => "Kilidi açmak için Yönetici PIN kodunu girin:".to_string(),
+            };
+            let Some(entered) = prompt_single_input(
+                state.hwnd,
+                "Yönetici PIN — USB HDD DISK SECURITY X",
+                &prompt_msg,
+                "",
+                true,
+            ) else {
+                return false;
+            };
+            if record.verify(&entered) {
+                true
+            } else {
+                show_warn(
+                    state.hwnd,
+                    "Hatalı PIN",
+                    "Girdiğiniz PIN kodu yanlış. Koruma kaldırılmadı.",
+                );
+                false
+            }
+        }
     }
 }
 
@@ -450,7 +501,8 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             unsafe { InvalidateRect(state.hwnd, null(), 0) };
         }
         ActionId::PinSettings => {
-            if state.settings.has_pin() {
+            let eff_pin = resolve_current_effective_pin(state);
+            if !matches!(eff_pin, EffectivePin::None) {
                 if !verify_pin_if_configured(state) {
                     return;
                 }
@@ -462,7 +514,50 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                     state.settings.pin_salt_hex = None;
                     state.settings.pin_hash_hex = None;
                     let _ = save_settings(&state.settings);
-                    state.push_log(LogTone::Info, "Yönetici PIN kilidi kaldırıldı.");
+
+                    let roots = collect_target_drive_roots(state, state.selected_drive());
+                    let mut locked_letters = Vec::new();
+                    let mut removed_letters = Vec::new();
+                    for (letter, root) in &roots {
+                        if drive_pin_exists(root) {
+                            match remove_drive_pin(root) {
+                                Ok(true) => removed_letters.push(format!("{letter}:\\")),
+                                Ok(false) => {}
+                                Err(_) => locked_letters.push(format!("{letter}:\\")),
+                            }
+                        }
+                    }
+                    for d in &mut state.drives {
+                        d.has_drive_pin = drive_pin_exists(&d.root_path);
+                    }
+
+                    if !locked_letters.is_empty() {
+                        show_warn(
+                            state.hwnd,
+                            "Sürücü Salt-Okunur Kilitli",
+                            &format!(
+                                "Yerel PIN ayarı kaldırıldı, ancak şu bölüm(ler) salt-okunur kilitli olduğu için taşınabilir PIN dosyası silinemedi: {}.\n\nÖnce 'Korumayı Durdur' ile kilidi açın, sonra PIN'i kaldırın.",
+                                locked_letters.join(", ")
+                            ),
+                        );
+                        state.push_log(
+                            LogTone::Warn,
+                            &format!(
+                                "Yerel PIN kaldırıldı; salt-okunur bölüm(ler)de taşınabilir PIN kaldı: {}.",
+                                locked_letters.join(", ")
+                            ),
+                        );
+                    } else if !removed_letters.is_empty() {
+                        state.push_log(
+                            LogTone::Info,
+                            &format!(
+                                "Yönetici PIN kilidi yerel ayardan ve sürücüden ({}) kaldırıldı.",
+                                removed_letters.join(", ")
+                            ),
+                        );
+                    } else {
+                        state.push_log(LogTone::Info, "Yönetici PIN kilidi kaldırıldı.");
+                    }
                     unsafe { InvalidateRect(state.hwnd, null(), 0) };
                     return;
                 }
@@ -484,13 +579,61 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                     show_warn(state.hwnd, "PIN Eşleşmiyor", "İki alana girilen PIN aynı değil.");
                     return;
                 }
-                let salt = generate_salt_hex();
-                let hash = hash_pin(&p1, &salt);
-                state.settings.pin_salt_hex = Some(salt);
-                state.settings.pin_hash_hex = Some(hash);
-                match save_settings(&state.settings) {
-                    Ok(_) => state.push_log(LogTone::Success, "Yönetici PIN kodu kaydedildi."),
-                    Err(e) => show_warn(state.hwnd, "Ayar Hatası", &e),
+                let record = PinRecord::new(&p1);
+                state.settings.pin_salt_hex = Some(record.salt_hex.clone());
+                state.settings.pin_hash_hex = Some(record.hash_hex.clone());
+                if let Err(e) = save_settings(&state.settings) {
+                    show_warn(state.hwnd, "Ayar Hatası", &e);
+                }
+
+                let roots = collect_target_drive_roots(state, state.selected_drive());
+                let mut written_letters = Vec::new();
+                let mut locked_letters = Vec::new();
+                for (letter, root) in &roots {
+                    let is_ro = state
+                        .drives
+                        .iter()
+                        .find(|d| d.letter == *letter)
+                        .map(|d| d.volume_is_read_only)
+                        .unwrap_or(false);
+                    if is_ro {
+                        locked_letters.push(format!("{letter}:\\"));
+                    } else if write_drive_pin(root, &record).is_ok() {
+                        written_letters.push(format!("{letter}:\\"));
+                    } else {
+                        locked_letters.push(format!("{letter}:\\"));
+                    }
+                }
+                for d in &mut state.drives {
+                    d.has_drive_pin = drive_pin_exists(&d.root_path);
+                }
+
+                if !locked_letters.is_empty() && written_letters.is_empty() {
+                    show_warn(
+                        state.hwnd,
+                        "PIN Kaydedildi — Taşınabilir Gömme Bekliyor",
+                        &format!(
+                            "PIN bu bilgisayara kaydedildi.\n\nAncak {} şu an salt-okunur kilitli olduğu için taşınabilir PIN diske yazılamadı.\n\nBaşka PC'lerde de PIN sorulması için sürücüyü bir kez 'Korumayı Durdur' ile açıp tekrar 'Korumayı Başlat' yapın; yeni PIN diske otomatik gömülecektir.",
+                            locked_letters.join(", ")
+                        ),
+                    );
+                    state.push_log(
+                        LogTone::Warn,
+                        "PIN bu PC'ye kaydedildi; kilitli diske gömmek için 1 kez kilidi açıp yeniden kilitleyin.",
+                    );
+                } else if !written_letters.is_empty() {
+                    state.push_log(
+                        LogTone::Success,
+                        &format!(
+                            "Yönetici PIN kaydedildi ve diske gömüldü ({}) — tüm PC'lerde sorulur.",
+                            written_letters.join(", ")
+                        ),
+                    );
+                } else {
+                    state.push_log(
+                        LogTone::Success,
+                        "Yönetici PIN kaydedildi; sürücü korunduğunda diske otomatik gömülecektir.",
+                    );
                 }
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
             }
@@ -546,6 +689,16 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             }
 
             let apply_acl = state.settings.enable_ntfs_acl_on_protect;
+            let pin_to_stamp = if enable {
+                state.settings.local_pin_record().or_else(|| {
+                    match resolve_current_effective_pin(state) {
+                        EffectivePin::Active { record, .. } => Some(record),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
             state.busy = true;
             state.busy_label = if enable {
                 format!("{}:\\ korumaya alınıyor...", drive.letter)
@@ -555,8 +708,9 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
-                let res = set_drive_protection(&drive, enable, apply_acl)
-                    .map(|r| r.detail_message);
+                let res =
+                    set_drive_protection(&drive, enable, apply_acl, pin_to_stamp.as_ref())
+                        .map(|r| r.detail_message);
                 post_worker_event(hwnd, WorkerEvent::ProtectionFinished(res));
             });
         }
@@ -588,6 +742,16 @@ fn handle_action(state: &mut AppState, action: ActionId) {
 
             let all_drives = state.drives.clone();
             let apply_acl = state.settings.enable_ntfs_acl_on_protect;
+            let pin_to_stamp = if enable {
+                state.settings.local_pin_record().or_else(|| {
+                    match resolve_current_effective_pin(state) {
+                        EffectivePin::Active { record, .. } => Some(record),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
             state.busy = true;
             state.busy_label = if enable {
                 "Multiboot bölümler korumaya alınıyor...".to_string()
@@ -597,8 +761,14 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
-                let res = set_whole_disk_protection(&all_drives, &drive, enable, apply_acl)
-                    .map(|r| r.detail_message);
+                let res = set_whole_disk_protection(
+                    &all_drives,
+                    &drive,
+                    enable,
+                    apply_acl,
+                    pin_to_stamp.as_ref(),
+                )
+                .map(|r| r.detail_message);
                 post_worker_event(hwnd, WorkerEvent::ProtectionFinished(res));
             });
         }
@@ -2364,12 +2534,51 @@ fn render_tab_settings(
     let btn_h = scale(31, dpi);
     let btn_x = pad + card_w - scale(14, dpi) - btn_w;
     let btn_y = cy + (card_h - btn_h) / 2;
+    let eff_pin = resolve_current_effective_pin(state);
+    let (pin_title, pin_subtitle, pin_btn_label, pin_btn_color): (String, &str, &str, u32) =
+        match &eff_pin {
+            EffectivePin::Active {
+                source: PinSource::DriveEmbedded(letter),
+                ..
+            } => (
+                format!("Yönetici PIN Kilidi ({letter}:\\ Gömülü)"),
+                "PIN sürücüye gömülü — tüm bilgisayarlarda kilit açılırken sorulur",
+                "Yönet",
+                theme::ACCENT_CYAN,
+            ),
+            EffectivePin::Active {
+                source: PinSource::ExeDirectory,
+                ..
+            } => (
+                "Yönetici PIN Kilidi (Taşınabilir)".to_string(),
+                "Taşınabilir PIN aktif — EXE ile taşınan tüm sistemlerde sorulur",
+                "Yönet",
+                theme::ACCENT_CYAN,
+            ),
+            EffectivePin::Active {
+                source: PinSource::LocalPc,
+                ..
+            } => (
+                "Yönetici PIN Kilidi (Bu PC)".to_string(),
+                "Yerel PIN aktif — seçili sürücü kilitlenince diske de gömülür",
+                "Yönet",
+                theme::ACCENT_CYAN,
+            ),
+            EffectivePin::Corrupted { .. } => (
+                "Yönetici PIN Kilidi (Kayıt Bozuk)".to_string(),
+                "Sürücüdeki PIN dosyası bozuk; güvenlik gereği kilit açılamaz",
+                "Yönet",
+                theme::DANGER_RED,
+            ),
+            EffectivePin::None => (
+                "Yönetici PIN Kilidi".to_string(),
+                "Belirlenince sürücüye gömülür; tüm PC'lerde korumayı kilitler",
+                "PIN Ekle",
+                theme::TEXT_PRIMARY,
+            ),
+        };
     canvas.draw_text_display(
-        if state.settings.has_pin() {
-            "Yönetici PIN Kilidi (Aktif)"
-        } else {
-            "Yönetici PIN Kilidi"
-        },
+        &pin_title,
         (pad + scale(14, dpi)) as f32,
         (cy + scale(13, dpi)) as f32,
         (btn_x - pad - scale(24, dpi)) as f32,
@@ -2381,7 +2590,7 @@ fn render_tab_settings(
         true,
     );
     canvas.draw_text_ellipsis(
-        "Korumayı durdururken yönetici PIN doğrulaması ister",
+        pin_subtitle,
         (pad + scale(14, dpi)) as f32,
         (cy + scale(37, dpi)) as f32,
         (btn_x - pad - scale(24, dpi)) as f32,
@@ -2400,15 +2609,11 @@ fn render_tab_settings(
         btn_y,
         btn_w,
         btn_h,
-        if state.settings.has_pin() { "Yönet" } else { "PIN Ekle" },
+        pin_btn_label,
         ActionId::PinSettings,
         theme::BTN_SEC_BG,
         theme::BTN_SEC_HOVER,
-        if state.settings.has_pin() {
-            theme::ACCENT_CYAN
-        } else {
-            theme::TEXT_PRIMARY
-        },
+        pin_btn_color,
         theme::BORDER_CARD,
         !state.busy,
         scalef(11.0, dpi),

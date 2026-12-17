@@ -1,5 +1,6 @@
 use crate::core::acl;
 use crate::core::integrity;
+use crate::core::pin::{self, PinRecord};
 use crate::core::safety::{
     self, can_display_drive, classify_device_media_kind, collect_sibling_lockable_drives,
     filter_drives_for_execution_scope, is_boot_helper_partition, is_protected_gpt_type_guid,
@@ -525,6 +526,7 @@ pub fn enumerate_drives_with_scope() -> DriveScanResult {
             _ => false,
         };
         let has_autorun_vaccine = vaccine::has_autorun_vaccine(&root_path);
+        let has_drive_pin = pin::drive_pin_exists(&root_path);
 
         let mut info = DriveInfo {
             letter,
@@ -556,6 +558,7 @@ pub fn enumerate_drives_with_scope() -> DriveScanResult {
             has_manifest: false,
             has_autorun_vaccine,
             ntfs_acl_locked: false,
+            has_drive_pin,
             disk_partition_count: 1,
             disk_partitions: Vec::new(),
             is_multiboot_disk: false,
@@ -896,13 +899,23 @@ pub fn set_drive_protection(
     drive: &DriveInfo,
     enable: bool,
     apply_ntfs_acl: bool,
+    pin_to_stamp: Option<&PinRecord>,
 ) -> Result<ProtectionOpResult, String> {
     validate_toggle_allowed(drive)?;
 
     let is_ntfs = drive.filesystem.eq_ignore_ascii_case("NTFS");
     let mut ntfs_acl_applied = false;
+    let mut portable_pin_stamped = false;
 
     if enable {
+        if let Some(pin_rec) = pin_to_stamp {
+            if !drive.volume_is_read_only {
+                pin::write_drive_pin(&drive.root_path, pin_rec)?;
+                portable_pin_stamped = true;
+            } else if pin::drive_pin_exists(&drive.root_path) {
+                portable_pin_stamped = true;
+            }
+        }
         if apply_ntfs_acl && is_ntfs && !drive.volume_is_read_only {
             acl::lock_ntfs_volume(&drive.root_path)?;
             ntfs_acl_applied = true;
@@ -937,21 +950,26 @@ pub fn set_drive_protection(
         let now_ro = query_volume_is_read_only_now(&drive.root_path);
         let gpt_portable = drive.partition_style == PartitionStyle::Gpt;
 
+        let pin_note = if portable_pin_stamped {
+            " Taşınabilir PIN diske gömüldü (başka PC'de de PIN ister)."
+        } else {
+            ""
+        };
         let detail_message = if now_ro {
             if gpt_portable {
                 format!(
-                    "{}:\\ korumaya alındı. GPT salt-okunur kilidi ANINDA aktif (Windows Defender ve virüsler dosya silemez/yazamıyor).",
+                    "{}:\\ korumaya alındı. GPT salt-okunur kilidi ANINDA aktif (Windows Defender ve virüsler dosya silemez/yazamıyor).{pin_note}",
                     drive.letter
                 )
             } else {
                 format!(
-                    "{}:\\ MBR salt-okunur kilidi ANINDA aktif. Not: MBR kilidi yerel bilgisayarda geçerlidir; taşınabilir mutlak koruma için GPT önerilir.",
+                    "{}:\\ MBR salt-okunur kilidi ANINDA aktif. Not: MBR kilidi yerel bilgisayarda geçerlidir; taşınabilir mutlak koruma için GPT önerilir.{pin_note}",
                     drive.letter
                 )
             }
         } else {
             format!(
-                "{}:\\ koruma bayrağı diske yazıldı. Açık dosya tutucular (veya programın USB içinden çalışması) nedeniyle tam salt-okunur bağlama için diski çıkarıp takın.",
+                "{}:\\ koruma bayrağı diske yazıldı. Açık dosya tutucular (veya programın USB içinden çalışması) nedeniyle tam salt-okunur bağlama için diski çıkarıp takın.{pin_note}",
                 drive.letter
             )
         };
@@ -962,6 +980,7 @@ pub fn set_drive_protection(
             pending_remount: !now_ro,
             gpt_portable,
             ntfs_acl_applied,
+            portable_pin_stamped,
             detail_message,
         })
     } else {
@@ -1013,6 +1032,7 @@ pub fn set_drive_protection(
             pending_remount: now_ro,
             gpt_portable: drive.partition_style == PartitionStyle::Gpt,
             ntfs_acl_applied: false,
+            portable_pin_stamped: false,
             detail_message,
         })
     }
@@ -1023,20 +1043,32 @@ pub fn set_whole_disk_protection(
     target: &DriveInfo,
     enable: bool,
     apply_ntfs_acl: bool,
+    pin_to_stamp: Option<&PinRecord>,
 ) -> Result<ProtectionOpResult, String> {
     let siblings = collect_sibling_lockable_drives(all_drives, target);
     if siblings.is_empty() {
         validate_toggle_allowed(target)?;
-        return set_drive_protection(target, enable, apply_ntfs_acl);
+        return set_drive_protection(target, enable, apply_ntfs_acl, pin_to_stamp);
     }
     if siblings.len() == 1 {
-        return set_drive_protection(&siblings[0], enable, apply_ntfs_acl);
+        return set_drive_protection(&siblings[0], enable, apply_ntfs_acl, pin_to_stamp);
     }
 
     let mut ntfs_acl_applied = false;
+    let mut portable_pin_stamped = false;
     let is_gpt = target.partition_style == PartitionStyle::Gpt;
 
     if enable {
+        if let Some(pin_rec) = pin_to_stamp {
+            for s in &siblings {
+                if !s.volume_is_read_only {
+                    pin::write_drive_pin(&s.root_path, pin_rec)?;
+                    portable_pin_stamped = true;
+                } else if pin::drive_pin_exists(&s.root_path) {
+                    portable_pin_stamped = true;
+                }
+            }
+        }
         for s in &siblings {
             if apply_ntfs_acl
                 && s.filesystem.eq_ignore_ascii_case("NTFS")
@@ -1105,22 +1137,27 @@ pub fn set_whole_disk_protection(
         part_labels.push(format!("{}:\\ ({})", s.letter, s.filesystem));
     }
 
+    let pin_note = if portable_pin_stamped {
+        " Taşınabilir PIN bölümlere gömüldü (tüm PC'lerde sorulur)."
+    } else {
+        ""
+    };
     let all_active = verified_count == siblings.len();
     let joined_parts = part_labels.join(" + ");
     let detail_message = if enable {
         if all_active {
             if is_gpt {
                 format!(
-                    "Multiboot tüm disk korundu ({joined_parts}). GPT salt-okunur kilidi tüm bölümlerde ANINDA aktif (Defender ve virüsler dosya silemez)."
+                    "Multiboot tüm disk korundu ({joined_parts}). GPT salt-okunur kilidi tüm bölümlerde ANINDA aktif (Defender ve virüsler dosya silemez).{pin_note}"
                 )
             } else {
                 format!(
-                    "Multiboot tüm disk korundu ({joined_parts}). MBR salt-okunur kilidi bu bilgisayarda ANINDA aktif; taşınabilir tam koruma için GPT önerilir."
+                    "Multiboot tüm disk korundu ({joined_parts}). MBR salt-okunur kilidi bu bilgisayarda ANINDA aktif; taşınabilir tam koruma için GPT önerilir.{pin_note}"
                 )
             }
         } else {
             format!(
-                "Multiboot koruma bayrağı yazıldı ({joined_parts}; {verified_count}/{} bölüm anında aktif). Kalan bölümler için diski çıkarıp takın.",
+                "Multiboot koruma bayrağı yazıldı ({joined_parts}; {verified_count}/{} bölüm anında aktif). Kalan bölümler için diski çıkarıp takın.{pin_note}",
                 siblings.len()
             )
         }
@@ -1141,6 +1178,7 @@ pub fn set_whole_disk_protection(
         pending_remount: !all_active,
         gpt_portable: is_gpt,
         ntfs_acl_applied,
+        portable_pin_stamped,
         detail_message,
     })
 }

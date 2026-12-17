@@ -173,6 +173,7 @@ pub struct DriveInfo {
     pub has_manifest: bool,
     pub has_autorun_vaccine: bool,
     pub ntfs_acl_locked: bool,
+    pub has_drive_pin: bool,
     pub disk_partition_count: usize,
     pub disk_partitions: Vec<PhysicalPartitionSummary>,
     pub is_multiboot_disk: bool,
@@ -195,6 +196,7 @@ pub struct ProtectionOpResult {
     pub pending_remount: bool,
     pub gpt_portable: bool,
     pub ntfs_acl_applied: bool,
+    pub portable_pin_stamped: bool,
     pub detail_message: String,
 }
 

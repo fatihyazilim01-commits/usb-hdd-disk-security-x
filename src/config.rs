@@ -36,6 +36,19 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn local_pin_record(&self) -> Option<crate::core::pin::PinRecord> {
+        match (&self.pin_salt_hex, &self.pin_hash_hex) {
+            (Some(salt), Some(hash)) if !salt.is_empty() && !hash.is_empty() => {
+                Some(crate::core::pin::PinRecord {
+                    version: 1,
+                    salt_hex: salt.clone(),
+                    hash_hex: hash.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub fn has_pin(&self) -> bool {
         self.pin_salt_hex.as_ref().map(|s| !s.is_empty()).unwrap_or(false)
             && self.pin_hash_hex.as_ref().map(|s| !s.is_empty()).unwrap_or(false)

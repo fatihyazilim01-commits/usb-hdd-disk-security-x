@@ -212,7 +212,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "usb_hdd_disk_security_x"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "blake3",
  "serde",
