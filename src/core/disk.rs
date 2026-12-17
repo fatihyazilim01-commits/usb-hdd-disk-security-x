@@ -369,6 +369,7 @@ fn current_exe_drive_letter() -> Option<char> {
 pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
     let (sys_letter, sys_disk) = detect_system_drive_and_disk();
     let self_letter = current_exe_drive_letter();
+    let self_disk = self_letter.and_then(|l| query_disk_extent(&format!("\\\\.\\{l}:")));
     let mask = unsafe { GetLogicalDrives() };
     let mut drives = Vec::new();
 
@@ -452,6 +453,10 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
             is_boot_helper_partition(is_efi_guid, &label, &filesystem, total_bytes);
         let boot_media = detect_boot_media(&root_path, is_efi_or_helper);
         let running_from_this_drive = self_letter == Some(letter);
+        let same_disk_as_running_exe = match (disk_number, self_disk) {
+            (Some(d), Some(sd)) => d == sd,
+            _ => false,
+        };
         let has_autorun_vaccine = vaccine::has_autorun_vaccine(&root_path);
 
         let mut info = DriveInfo {
@@ -477,6 +482,7 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
             volume_is_read_only,
             boot_media,
             running_from_this_drive,
+            same_disk_as_running_exe,
             has_manifest: false,
             has_autorun_vaccine,
             ntfs_acl_locked: false,
@@ -604,6 +610,8 @@ pub fn enumerate_usb_drives() -> Vec<DriveInfo> {
 
     drives.sort_by_key(|d| {
         (
+            !d.same_disk_as_running_exe && !d.running_from_this_drive,
+            !d.running_from_this_drive,
             d.disk_number.unwrap_or(u32::MAX),
             d.partition_number.unwrap_or(u32::MAX),
             d.letter,

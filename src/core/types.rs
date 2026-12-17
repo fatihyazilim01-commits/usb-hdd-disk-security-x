@@ -123,6 +123,7 @@ pub struct DriveInfo {
     pub volume_is_read_only: bool,
     pub boot_media: BootMediaKind,
     pub running_from_this_drive: bool,
+    pub same_disk_as_running_exe: bool,
     pub has_manifest: bool,
     pub has_autorun_vaccine: bool,
     pub ntfs_acl_locked: bool,

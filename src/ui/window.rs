@@ -4,7 +4,9 @@ use crate::core::disk::{
 };
 use crate::core::integrity::{create_and_save_manifest, verify_manifest};
 use crate::core::pin::{generate_salt_hex, hash_pin, verify_pin};
-use crate::core::safety::{classify_protection_mode, collect_sibling_lockable_drives};
+use crate::core::safety::{
+    classify_protection_mode, collect_sibling_lockable_drives, select_preferred_drive_index,
+};
 use crate::core::types::{
     BootMediaKind, DriveInfo, PartitionStyle, ProtectionMode, ReleaseInfo, ThreatScanReport,
     UpdateCheckResult, VaccineStatus,
@@ -130,6 +132,7 @@ struct AppState {
     settings: AppSettings,
     drives: Vec<DriveInfo>,
     selected_idx: usize,
+    user_selected_drive: bool,
     scroll_offset: usize,
     busy: bool,
     busy_label: String,
@@ -367,6 +370,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
         ActionId::SelectDrive(idx) => {
             if idx < state.drives.len() {
                 state.selected_idx = idx;
+                state.user_selected_drive = true;
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
             }
         }
@@ -678,24 +682,37 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
         WorkerEvent::DrivesRefreshed(drives) => {
             state.busy = false;
             state.busy_label.clear();
-            let prev_letter = state.selected_drive().map(|d| d.letter);
-            state.drives = drives;
-            if let Some(pl) = prev_letter {
-                state.selected_idx = state
-                    .drives
-                    .iter()
-                    .position(|d| d.letter == pl)
-                    .unwrap_or(0);
+            let prev_letter = if state.user_selected_drive {
+                state.selected_drive().map(|d| d.letter)
             } else {
-                state.selected_idx = 0;
-            }
+                None
+            };
+            state.drives = drives;
+            state.selected_idx = select_preferred_drive_index(&state.drives, prev_letter);
             if state.scroll_offset >= state.drives.len() {
                 state.scroll_offset = 0;
             }
-            state.push_log(
-                LogTone::Info,
-                format!("{} USB / Harici bölüm hazır.", state.drives.len()),
-            );
+            if let Some(sel) = state.selected_drive() {
+                if sel.running_from_this_drive && !state.user_selected_drive {
+                    state.push_log(
+                        LogTone::Info,
+                        format!(
+                            "Akıllı algılama: {}:\\ ({}) üzerinden çalışıyor — otomatik seçildi.",
+                            sel.letter, sel.label
+                        ),
+                    );
+                } else {
+                    state.push_log(
+                        LogTone::Info,
+                        format!("{} USB / Harici bölüm hazır.", state.drives.len()),
+                    );
+                }
+            } else {
+                state.push_log(
+                    LogTone::Info,
+                    format!("{} USB / Harici bölüm hazır.", state.drives.len()),
+                );
+            }
         }
         WorkerEvent::ProtectionFinished(res) => {
             state.busy = false;
@@ -1530,8 +1547,13 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
                 .map(|n| format!("D{n}"))
                 .unwrap_or_else(|| "USB".to_string());
             let multi_tag = if d.is_multiboot_disk { " • M" } else { "" };
+            let host_tag = if d.running_from_this_drive {
+                " • BU DİSK"
+            } else {
+                ""
+            };
             let sub = format!(
-                "{disk_tag}{multi_tag} • {} • {} • {}",
+                "{disk_tag}{multi_tag}{host_tag} • {} • {} • {}",
                 d.partition_style.display_name(),
                 d.filesystem,
                 format_bytes(d.total_bytes)
@@ -2442,6 +2464,7 @@ pub fn run_gui() -> Result<(), String> {
         settings,
         drives: Vec::new(),
         selected_idx: 0,
+        user_selected_drive: false,
         scroll_offset: 0,
         busy: false,
         busy_label: String::new(),

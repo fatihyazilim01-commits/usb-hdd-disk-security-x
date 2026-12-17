@@ -6,8 +6,9 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    AllocateAndInitializeSid, FreeSid, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, SID_IDENTIFIER_AUTHORITY,
+    AllocateAndInitializeSid, CheckTokenMembership, FreeSid, ACL, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
+    SID_IDENTIFIER_AUTHORITY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
@@ -206,4 +207,14 @@ pub fn unlock_ntfs_volume(root_path: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Verifies at runtime that the current process token has active Administrator elevation.
+pub fn is_running_as_administrator() -> bool {
+    let Ok(admins) = create_admins_sid() else {
+        return false;
+    };
+    let mut is_member: i32 = 0;
+    let ok = unsafe { CheckTokenMembership(0, admins.0, &mut is_member) };
+    ok != 0 && is_member != 0
 }

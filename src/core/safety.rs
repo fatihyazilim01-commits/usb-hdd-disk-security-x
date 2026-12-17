@@ -68,7 +68,10 @@ pub fn can_display_drive(drive: &DriveInfo) -> bool {
     if drive.is_system_drive || drive.same_disk_as_system {
         return false;
     }
-    drive.is_removable || matches!(drive.bus_kind, BusKind::Usb | BusKind::Sd | BusKind::Mmc)
+    drive.is_removable
+        || matches!(drive.bus_kind, BusKind::Usb | BusKind::Sd | BusKind::Mmc)
+        || drive.running_from_this_drive
+        || drive.same_disk_as_running_exe
 }
 
 pub fn validate_toggle_allowed(drive: &DriveInfo) -> Result<(), String> {
@@ -84,10 +87,13 @@ pub fn validate_toggle_allowed(drive: &DriveInfo) -> Result<(), String> {
                 .to_string(),
         );
     }
-    if !(drive.is_removable || matches!(drive.bus_kind, BusKind::Usb | BusKind::Sd | BusKind::Mmc))
+    if !(drive.is_removable
+        || matches!(drive.bus_kind, BusKind::Usb | BusKind::Sd | BusKind::Mmc)
+        || drive.running_from_this_drive
+        || drive.same_disk_as_running_exe)
     {
         return Err(
-            "Güvenlik kilidi: Sadece USB, SD/MMC veya çıkarılabilir harici diskler korunabilir."
+            "Güvenlik kilidi: Sadece USB, SD/MMC, çıkarılabilir harici diskler veya uygulamanın çalıştığı harici disk korunabilir."
                 .to_string(),
         );
     }
@@ -99,6 +105,18 @@ pub fn validate_toggle_allowed(drive: &DriveInfo) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+pub fn select_preferred_drive_index(drives: &[DriveInfo], prev_letter: Option<char>) -> usize {
+    if let Some(pl) = prev_letter {
+        if let Some(pos) = drives.iter().position(|d| d.letter == pl) {
+            return pos;
+        }
+    }
+    if let Some(pos) = drives.iter().position(|d| d.running_from_this_drive) {
+        return pos;
+    }
+    0
 }
 
 /// Sets or clears bit 60 (`GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY`) while preserving all other 63 bits.
@@ -178,6 +196,7 @@ mod tests {
             volume_is_read_only: false,
             boot_media: BootMediaKind::WindowsSetupUsb,
             running_from_this_drive: false,
+            same_disk_as_running_exe: false,
             has_manifest: false,
             has_autorun_vaccine: false,
             ntfs_acl_locked: false,
@@ -279,5 +298,35 @@ mod tests {
         assert_eq!(siblings.len(), 2);
         assert_eq!(siblings[0].letter, 'E');
         assert_eq!(siblings[1].letter, 'F');
+    }
+
+    #[test]
+    fn smart_host_drive_allows_usb_sata_bridge_but_still_blocks_os_drive() {
+        let mut bridge_hdd = sample_usb_gpt();
+        bridge_hdd.bus_kind = BusKind::Other(0);
+        bridge_hdd.is_removable = false;
+        bridge_hdd.running_from_this_drive = true;
+        bridge_hdd.same_disk_as_running_exe = true;
+        assert!(can_display_drive(&bridge_hdd));
+        assert!(validate_toggle_allowed(&bridge_hdd).is_ok());
+
+        let mut os_drive = bridge_hdd;
+        os_drive.is_system_drive = true;
+        assert!(!can_display_drive(&os_drive));
+        assert!(validate_toggle_allowed(&os_drive).is_err());
+    }
+
+    #[test]
+    fn select_preferred_drive_index_picks_running_drive_automatically() {
+        let mut d1 = sample_usb_gpt();
+        d1.letter = 'E';
+        let mut d2 = sample_usb_gpt();
+        d2.letter = 'F';
+        d2.running_from_this_drive = true;
+
+        let list = vec![d1, d2];
+        assert_eq!(select_preferred_drive_index(&list, None), 1);
+        assert_eq!(select_preferred_drive_index(&list, Some('E')), 0);
+        assert_eq!(select_preferred_drive_index(&list, Some('Z')), 1);
     }
 }
