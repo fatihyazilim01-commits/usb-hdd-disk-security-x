@@ -397,15 +397,16 @@ impl GpCanvas {
         enabled: bool,
     ) {
         let t = progress_01.clamp(0.0, 1.0);
+        let pal = theme::p();
         let track_col = if !enabled {
-            theme::BTN_DISABLED
+            pal.btn_disabled
         } else {
-            lerp_argb(theme::BORDER_CARD, theme::CTA_SKY, t)
+            lerp_argb(pal.border_card, pal.cta_sky, t)
         };
         let border_col = if !enabled {
-            theme::BORDER_SUBTLE
+            pal.border_subtle
         } else {
-            lerp_argb(theme::BORDER_SUBTLE, theme::BORDER_ACTIVE, t)
+            lerp_argb(pal.border_subtle, pal.border_active, t)
         };
         self.fill_round_rect(x, y, w, h, h * 0.5, track_col);
         self.draw_round_rect(x, y, w, h, h * 0.5, border_col, 1.0);
@@ -416,9 +417,9 @@ impl GpCanvas {
         let x_on = x + w - pad - knob_d;
         let knob_x = x_off + (x_on - x_off) * t;
         let knob_col = if enabled {
-            theme::TEXT_PRIMARY
+            pal.text_primary
         } else {
-            theme::TEXT_MUTED
+            pal.text_muted
         };
         self.fill_ellipse(knob_x, y + pad, knob_d, knob_d, knob_col);
     }
@@ -483,13 +484,14 @@ impl GpCanvas {
         );
 
         // Metallic circular chamber
+        let pal = theme::p();
         self.fill_ellipse_gradient(
             cx - radius,
             cy - radius,
             radius * 2.0,
             radius * 2.0,
-            theme::ORB_TOP,
-            theme::ORB_BOT,
+            pal.orb_top,
+            pal.orb_bot,
         );
         let rim_col = lerp_argb(accent_dim, accent_bright, 0.25 + 0.75 * p);
         self.draw_ellipse(
@@ -520,7 +522,7 @@ impl GpCanvas {
                 radius * 2.04,
                 deg,
                 95.0,
-                theme::ACCENT_CYAN,
+                pal.accent_cyan,
                 2.4,
             );
         }
@@ -802,14 +804,15 @@ impl GpCanvas {
         let bd_a = ((0xFF as f32) * a) as u8;
         let tx_a = ((0xFF as f32) * a) as u8;
 
-        self.fill_round_rect(x, y, w, h, 6.0 * scale_f, with_alpha(theme::BG_TOOLTIP, bg_a));
+        let pal = theme::p();
+        self.fill_round_rect(x, y, w, h, 6.0 * scale_f, with_alpha(pal.bg_tooltip, bg_a));
         self.draw_round_rect(
             x,
             y,
             w,
             h,
             6.0 * scale_f,
-            with_alpha(theme::BORDER_TOOLTIP, bd_a),
+            with_alpha(pal.border_tooltip, bd_a),
             1.0,
         );
 
@@ -823,7 +826,7 @@ impl GpCanvas {
                 GdipAddPathLine(tri, cx + tri_w, y + h - 0.5, cx, y + h + tri_h);
                 GdipClosePathFigure(tri);
                 let mut brush: *mut GpSolidFill = null_mut();
-                if GdipCreateSolidFill(with_alpha(theme::BG_TOOLTIP, bg_a), &mut brush) == 0
+                if GdipCreateSolidFill(with_alpha(pal.bg_tooltip, bg_a), &mut brush) == 0
                     && !brush.is_null()
                 {
                     GdipFillPath(self.graphics, brush as *mut GpBrush, tri);
@@ -841,7 +844,7 @@ impl GpCanvas {
             h,
             11.0 * scale_f,
             true,
-            with_alpha(theme::TEXT_PRIMARY, tx_a),
+            with_alpha(pal.text_primary, tx_a),
             true,
             true,
             true,

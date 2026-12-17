@@ -527,6 +527,7 @@ pub fn enumerate_drives_with_scope() -> DriveScanResult {
         };
         let has_autorun_vaccine = vaccine::has_autorun_vaccine(&root_path);
         let has_drive_pin = pin::drive_pin_exists(&root_path);
+        let quarantine_count = vaccine::list_quarantined_items(&root_path).len();
 
         let mut info = DriveInfo {
             letter,
@@ -559,6 +560,7 @@ pub fn enumerate_drives_with_scope() -> DriveScanResult {
             has_autorun_vaccine,
             ntfs_acl_locked: false,
             has_drive_pin,
+            quarantine_count,
             disk_partition_count: 1,
             disk_partitions: Vec::new(),
             is_multiboot_disk: false,

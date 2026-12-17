@@ -20,6 +20,7 @@ pub struct AppSettings {
     pub pin_hash_hex: Option<String>,
     pub enable_ntfs_acl_on_protect: bool,
     pub enable_manifest_on_protect: bool,
+    pub theme: crate::ui::theme::ThemeId,
 }
 
 impl Default for AppSettings {
@@ -31,6 +32,7 @@ impl Default for AppSettings {
             pin_hash_hex: None,
             enable_ntfs_acl_on_protect: true,
             enable_manifest_on_protect: false,
+            theme: crate::ui::theme::ThemeId::MidnightCyan,
         }
     }
 }

@@ -12,15 +12,18 @@ use crate::core::safety::{
 };
 use crate::core::types::{
     DriveInfo, DriveScanResult, ExecutionScope, PartitionStyle, ProtectionMode, ReleaseInfo,
-    ThreatScanReport, UpdateCheckResult, VaccineStatus,
+    ThreatKind, ThreatScanReport, UpdateCheckResult, VaccineStatus,
 };
 use crate::core::updater::{
     check_latest_release, download_and_apply_update_with_progress, progress_ratio, UpdateProgress,
 };
-use crate::core::vaccine::{apply_autorun_vaccine, clean_drive_threats, scan_drive_threats};
-use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_warn};
+use crate::core::vaccine::{
+    apply_autorun_vaccine, clean_drive_threats, list_quarantined_items, purge_all_quarantined,
+    restore_all_quarantined, scan_drive_threats,
+};
+use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_info, show_warn};
 use crate::ui::graphics::{GdiplusGuard, GpCanvas, OrbVisualState};
-use crate::ui::theme::{self, scale, scalef};
+use crate::ui::theme::{self, scale, scalef, ThemeId};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::zeroed;
@@ -103,7 +106,9 @@ enum ActionId {
     VerifyManifest,
     ScanThreats,
     CleanThreats,
+    ManageQuarantine,
     ApplyVaccine,
+    SelectTheme(ThemeId),
     RetryMandatoryUpdate,
     ExitApp,
     SelectDrive(usize),
@@ -304,6 +309,23 @@ struct DwmMargins {
     cy_bottom_height: i32,
 }
 
+fn update_dwm_border_color_compat(hwnd: HWND) {
+    unsafe {
+        let dwm_name = to_wide_null("dwmapi.dll");
+        let dwm = LoadLibraryW(dwm_name.as_ptr());
+        if dwm == 0 {
+            return;
+        }
+        let fn_attr = b"DwmSetWindowAttribute\0";
+        if let Some(proc) = GetProcAddress(dwm, fn_attr.as_ptr()) {
+            type DwmSetFn = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+            let f: DwmSetFn = std::mem::transmute(proc);
+            let border_bgr: u32 = theme::p().dwm_border_bgr;
+            let _ = f(hwnd, 34, &border_bgr as *const u32 as *const c_void, 4);
+        }
+    }
+}
+
 /// Enables frameless DWM shadow, dark mode, rounded corners (Win11), and thin border via dynamic lookup; Win7-safe.
 fn enable_frameless_dwm_compat(hwnd: HWND) {
     unsafe {
@@ -321,7 +343,7 @@ fn enable_frameless_dwm_compat(hwnd: HWND) {
             let _ = f(hwnd, 19, &enabled as *const i32 as *const c_void, 4);
             let corner_round: i32 = 2; // DWMWCP_ROUND on Win11
             let _ = f(hwnd, 33, &corner_round as *const i32 as *const c_void, 4);
-            let border_bgr: u32 = 0x0034_2218; // Subtle BGR border matching #182234
+            let border_bgr: u32 = theme::p().dwm_border_bgr;
             let _ = f(hwnd, 34, &border_bgr as *const u32 as *const c_void, 4);
         }
         let fn_ext = b"DwmExtendFrameIntoClientArea\0";
@@ -930,19 +952,149 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 return;
             }
+            let mut preview_lines: Vec<String> = report
+                .findings
+                .iter()
+                .take(8)
+                .map(|f| {
+                    let action_tag = match f.kind {
+                        ThreatKind::HijackedHiddenFolder => "[Klasör Aç]",
+                        _ => "[Karantina]",
+                    };
+                    let display_name = if f.name.trim().is_empty() {
+                        "(Boşluk isimli klasör)"
+                    } else {
+                        f.name.as_str()
+                    };
+                    format!("• {action_tag} {display_name}")
+                })
+                .collect();
+            if report.findings.len() > 8 {
+                preview_lines.push(format!("... ve {} öğe daha.", report.findings.len() - 8));
+            }
+            let confirm_msg = format!(
+                "{}:\\ üzerinde {} şüpheli öğe bulundu:\n\n{}\n\nGizli klasörler görünür yapılacak ve dosyalar karantinaya taşınacak. Devam edilsin mi?",
+                drive.letter,
+                report.findings.len(),
+                preview_lines.join("\n")
+            );
+            if !ask_yes_no(state.hwnd, "Temizlik ve Karantina Onayı", &confirm_msg) {
+                return;
+            }
             state.busy = true;
             state.busy_label = format!("{}:\\ şüpheli dosyalar karantinaya alınıyor...", drive.letter);
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
                 let res = clean_drive_threats(&drive.root_path, &report).map(|c| {
-                    format!(
-                        "{}:\\ temizlendi: {} klasör açıldı, {} dosya karantinaya alındı.",
-                        drive.letter, c.unhidden_folders, c.quarantined_files
-                    )
+                    if c.skipped_errors.is_empty() {
+                        format!(
+                            "{}:\\ temizlendi: {} klasör açıldı, {} dosya karantinaya alındı.",
+                            drive.letter, c.unhidden_folders, c.quarantined_files
+                        )
+                    } else {
+                        format!(
+                            "{}:\\ kısmi temizlik: {} klasör açıldı, {} dosya karantinaya alındı ({} öğe kilitli/atlandı).",
+                            drive.letter,
+                            c.unhidden_folders,
+                            c.quarantined_files,
+                            c.skipped_errors.len()
+                        )
+                    }
                 });
                 post_worker_event(hwnd, WorkerEvent::CleanFinished(res));
             });
+        }
+        ActionId::ManageQuarantine => {
+            if state.busy {
+                return;
+            }
+            let Some(drive) = state.selected_drive().cloned() else {
+                return;
+            };
+            if drive.volume_is_read_only {
+                state.push_log(
+                    LogTone::Warn,
+                    "Karantina yönetimi için önce Bakım Modunu (korumayı durdur) açın.",
+                );
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
+                return;
+            }
+            let items = list_quarantined_items(&drive.root_path);
+            if items.is_empty() {
+                show_info(
+                    state.hwnd,
+                    "Karantina Boş",
+                    &format!("{}:\\ sürücüsünde karantinada bekleyen dosya yok.", drive.letter),
+                );
+                return;
+            }
+            let mut list_lines: Vec<String> = items
+                .iter()
+                .take(8)
+                .map(|it| format!("• {}", it.original_name))
+                .collect();
+            if items.len() > 8 {
+                list_lines.push(format!("... ve {} dosya daha.", items.len() - 8));
+            }
+            let msg = format!(
+                "{}:\\ karantinasında {} dosya bulunuyor:\n\n{}\n\nBu dosyalar KALICI OLARAK SİLİNSİN mi?\n(Geri yüklemek istiyorsanız 'Hayır'a tıklayın)",
+                drive.letter,
+                items.len(),
+                list_lines.join("\n")
+            );
+            if ask_yes_no(state.hwnd, "Karantina Yönetimi", &msg) {
+                match purge_all_quarantined(&drive.root_path) {
+                    Ok(cnt) => {
+                        state.push_log(
+                            LogTone::Success,
+                            format!("{}:\\ karantinasından {cnt} dosya kalıcı olarak silindi.", drive.letter),
+                        );
+                        trigger_refresh(state);
+                        return;
+                    }
+                    Err(e) => {
+                        state.push_log(LogTone::Error, e.clone());
+                        show_warn(state.hwnd, "Karantina Silme Hatası", &e);
+                    }
+                }
+            } else if ask_yes_no(
+                state.hwnd,
+                "Karantinadan Geri Yükle",
+                &format!(
+                    "Karantinadaki {} dosya {}:\\ üzerindeki orijinal konumuna GERİ YÜKLENSİN mi?",
+                    items.len(),
+                    drive.letter
+                ),
+            ) {
+                match restore_all_quarantined(&drive.root_path) {
+                    Ok(cnt) => {
+                        state.push_log(
+                            LogTone::Info,
+                            format!("{}:\\ karantinasından {cnt} dosya orijinal yerine geri yüklendi.", drive.letter),
+                        );
+                        trigger_refresh(state);
+                        return;
+                    }
+                    Err(e) => {
+                        state.push_log(LogTone::Error, e.clone());
+                        show_warn(state.hwnd, "Geri Yükleme Hatası", &e);
+                    }
+                }
+            }
+        }
+        ActionId::SelectTheme(id) => {
+            if state.settings.theme != id {
+                state.settings.theme = id;
+                theme::set_active_theme(id);
+                let _ = save_settings(&state.settings);
+                update_dwm_border_color_compat(state.hwnd);
+                state.push_log(
+                    LogTone::Info,
+                    format!("Arayüz teması güncellendi: {}.", id.display_name()),
+                );
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
+            }
         }
         ActionId::ApplyVaccine => {
             if state.busy {
@@ -1095,6 +1247,8 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                 Ok(msg) => {
                     state.last_scan = None;
                     state.push_log(LogTone::Success, msg);
+                    trigger_refresh(state);
+                    return;
                 }
                 Err(e) => state.push_log(LogTone::Error, format!("Temizleme hatası: {e}")),
             }
@@ -1213,13 +1367,13 @@ fn draw_pill_btn(
 ) {
     let is_hov = enabled && hovered == Some(action);
     let bg = if !enabled {
-        theme::BTN_DISABLED
+        theme::p().btn_disabled
     } else if is_hov {
         bg_hover
     } else {
         bg_normal
     };
-    let txt_c = if enabled { fg } else { theme::TEXT_MUTED };
+    let txt_c = if enabled { fg } else { theme::p().text_muted };
     canvas.fill_round_rect(x as f32, y as f32, w as f32, h as f32, radius, bg);
     if border != 0 {
         canvas.draw_round_rect(
@@ -1228,7 +1382,7 @@ fn draw_pill_btn(
             w as f32,
             h as f32,
             radius,
-            if is_hov { theme::BORDER_ACTIVE } else { border },
+            if is_hov { theme::p().border_active } else { border },
             1.0,
         );
     }
@@ -1322,7 +1476,7 @@ fn render_header_and_banner(
         scale(18, dpi) as f32,
         scalef(10.0, dpi),
         false,
-        theme::TEXT_MUTED,
+        theme::p().text_muted,
         false,
         true,
     );
@@ -1340,14 +1494,14 @@ fn render_header_and_banner(
             let hover_bg = if act == ActionId::WindowClose {
                 0xFFDC_2626
             } else {
-                0xFF1A_2436
+                theme::p().bg_card_hover
             };
             canvas.fill_rect(bx as f32, 0.0, win_btn_w as f32, win_btn_h as f32, hover_bg);
         }
         let fg = if hovered {
             0xFFFF_FFFF
         } else {
-            theme::TEXT_SECONDARY
+            theme::p().text_secondary
         };
         let cx = bx as f32 + win_btn_w as f32 * 0.5;
         let cy = win_btn_h as f32 * 0.5;
@@ -1362,7 +1516,7 @@ fn render_header_and_banner(
                     let s = scalef(7.2, dpi);
                     let off = scalef(2.2, dpi);
                     canvas.draw_rect(cx - s * 0.5 + off, cy - s * 0.5 - off * 0.5, s, s, fg, scalef(1.2, dpi));
-                    canvas.fill_rect(cx - s * 0.5 - off * 0.5, cy - s * 0.5 + off * 0.5, s, s, if hovered { 0xFF1A_2436 } else { theme::BG_TOP });
+                    canvas.fill_rect(cx - s * 0.5 - off * 0.5, cy - s * 0.5 + off * 0.5, s, s, if hovered { theme::p().bg_card_hover } else { theme::p().bg_top });
                     canvas.draw_rect(cx - s * 0.5 - off * 0.5, cy - s * 0.5 + off * 0.5, s, s, fg, scalef(1.2, dpi));
                 } else {
                     let s = scalef(9.0, dpi);
@@ -1397,7 +1551,7 @@ fn render_header_and_banner(
         (icon_y - scale(4, dpi)) as f32,
         (icon_sz + scale(8, dpi)) as f32,
         (icon_sz + scale(8, dpi)) as f32,
-        theme::with_alpha(theme::ACCENT_CYAN, 26),
+        theme::with_alpha(theme::p().accent_cyan, 26),
     );
     canvas.draw_hicon(state.big_icon, pad, icon_y, icon_sz, icon_sz);
 
@@ -1410,7 +1564,7 @@ fn render_header_and_banner(
         scale(23, dpi) as f32,
         scalef(16.5, dpi),
         true,
-        theme::TEXT_PRIMARY,
+        theme::p().text_primary,
         false,
         true,
     );
@@ -1422,7 +1576,7 @@ fn render_header_and_banner(
         scale(18, dpi) as f32,
         scalef(10.5, dpi),
         false,
-        theme::TEXT_MUTED,
+        theme::p().text_muted,
         false,
         true,
     );
@@ -1434,7 +1588,7 @@ fn render_header_and_banner(
         scale(17, dpi) as f32,
         scalef(11.5, dpi),
         false,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
@@ -1443,16 +1597,16 @@ fn render_header_and_banner(
     let (pill_bg, pill_fg, pill_txt) = match state.selected_drive() {
         Some(d) => match classify_protection_mode(d) {
             ProtectionMode::ProtectedGptPortable | ProtectionMode::ProtectedMbrLocal => {
-                (theme::STATUS_ON_BG, theme::STATUS_ON_FG, "Korumalı")
+                (theme::p().status_on_bg, theme::p().status_on_fg, "Korumalı")
             }
             ProtectionMode::ProtectedAclOnly | ProtectionMode::PendingRemount => {
-                (theme::STATUS_WAIT_BG, theme::STATUS_WAIT_FG, "Beklemede")
+                (theme::p().status_wait_bg, theme::p().status_wait_fg, "Beklemede")
             }
             ProtectionMode::WritableMaintenance => {
-                (theme::STATUS_OFF_BG, theme::STATUS_OFF_FG, "Devre dışı")
+                (theme::p().status_off_bg, theme::p().status_off_fg, "Devre dışı")
             }
         },
-        None => (theme::BTN_SEC_BG, theme::TEXT_MUTED, "Disk yok"),
+        None => (theme::p().btn_sec_bg, theme::p().text_muted, "Disk yok"),
     };
 
     let pill_w = scale(104, dpi);
@@ -1498,7 +1652,7 @@ fn render_header_and_banner(
         banner_w as f32,
         banner_h as f32,
         scalef(11.0, dpi),
-        theme::BG_BANNER_CYAN,
+        theme::p().bg_banner_cyan,
     );
     canvas.draw_round_rect(
         pad as f32,
@@ -1506,14 +1660,14 @@ fn render_header_and_banner(
         banner_w as f32,
         banner_h as f32,
         scalef(11.0, dpi),
-        theme::BORDER_BANNER_CYAN,
+        theme::p().border_banner_cyan,
         1.1,
     );
 
     if let Some(m) = &state.mandatory_update {
         let r_cx = (pad + scale(20, dpi)) as f32;
         let r_cy = (banner_y + banner_h / 2) as f32;
-        canvas.draw_refresh_icon(r_cx, r_cy, scalef(7.5, dpi), theme::ACCENT_CYAN);
+        canvas.draw_refresh_icon(r_cx, r_cy, scalef(7.5, dpi), theme::p().accent_cyan);
         canvas.draw_text_display(
             &format!("Sürüm {} zorunlu güncellemesi", m.release.version),
             (pad + scale(38, dpi)) as f32,
@@ -1522,7 +1676,7 @@ fn render_header_and_banner(
             scale(19, dpi) as f32,
             scalef(12.0, dpi),
             true,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             false,
             true,
         );
@@ -1534,7 +1688,7 @@ fn render_header_and_banner(
             scale(18, dpi) as f32,
             scalef(11.0, dpi),
             false,
-            theme::ACCENT_CYAN,
+            theme::p().accent_cyan,
             false,
             true,
         );
@@ -1551,9 +1705,9 @@ fn render_header_and_banner(
             k_w,
             k_h,
             d.media_kind.short_badge(),
-            theme::ACCENT_CYAN_SOFT,
-            theme::ACCENT_CYAN,
-            theme::BORDER_BANNER_CYAN,
+            theme::p().accent_cyan_soft,
+            theme::p().accent_cyan,
+            theme::p().border_banner_cyan,
             scalef(9.5, dpi),
             scalef(5.0, dpi),
             true,
@@ -1592,7 +1746,7 @@ fn render_header_and_banner(
             scale(19, dpi) as f32,
             scalef(12.5, dpi),
             true,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             false,
             true,
         );
@@ -1604,7 +1758,7 @@ fn render_header_and_banner(
             scale(17, dpi) as f32,
             scalef(10.5, dpi),
             false,
-            theme::TEXT_SECONDARY,
+            theme::p().text_secondary,
             false,
             true,
         );
@@ -1626,9 +1780,9 @@ fn render_header_and_banner(
             act_h,
             btn_lbl,
             btn_act,
-            theme::CTA_SKY,
-            theme::CTA_SKY_HOVER,
-            theme::TEXT_DARK,
+            theme::p().cta_sky,
+            theme::p().cta_sky_hover,
+            theme::p().text_dark,
             0,
             not_busy,
             scalef(11.5, dpi),
@@ -1637,7 +1791,7 @@ fn render_header_and_banner(
     } else {
         let r_cx = (pad + scale(20, dpi)) as f32;
         let r_cy = (banner_y + banner_h / 2) as f32;
-        canvas.draw_refresh_icon(r_cx, r_cy, scalef(7.5, dpi), theme::ACCENT_CYAN);
+        canvas.draw_refresh_icon(r_cx, r_cy, scalef(7.5, dpi), theme::p().accent_cyan);
         let act_w = scale(92, dpi);
         let act_h = scale(31, dpi);
         let act_x = pad + banner_w - scale(12, dpi) - act_w;
@@ -1651,7 +1805,7 @@ fn render_header_and_banner(
             scale(19, dpi) as f32,
             scalef(12.5, dpi),
             true,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             false,
             true,
         );
@@ -1663,7 +1817,7 @@ fn render_header_and_banner(
             scale(17, dpi) as f32,
             scalef(10.5, dpi),
             false,
-            theme::TEXT_SECONDARY,
+            theme::p().text_secondary,
             false,
             true,
         );
@@ -1677,9 +1831,9 @@ fn render_header_and_banner(
             act_h,
             "Yenile",
             ActionId::Refresh,
-            theme::CTA_SKY,
-            theme::CTA_SKY_HOVER,
-            theme::TEXT_DARK,
+            theme::p().cta_sky,
+            theme::p().cta_sky_hover,
+            theme::p().text_dark,
             0,
             !state.busy,
             scalef(11.5, dpi),
@@ -1768,7 +1922,7 @@ fn render_tab_protect(
             scale(36, dpi) as f32,
             scalef(26.0, dpi),
             true,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             true,
             true,
         );
@@ -1782,7 +1936,7 @@ fn render_tab_protect(
             scale(20, dpi) as f32,
             scalef(12.5, dpi),
             false,
-            theme::TEXT_SECONDARY,
+            theme::p().text_secondary,
             true,
             true,
         );
@@ -1802,22 +1956,22 @@ fn render_tab_protect(
                     (
                         ActionId::ToggleWholeDiskProtect,
                         format!("Tüm Diski Koru ({} Bölüm)", siblings.len()),
-                        theme::GRAD_CYAN_TOP,
-                        theme::GRAD_CYAN_BOT,
-                        theme::GRAD_CYAN_HOVER_TOP,
-                        theme::GRAD_CYAN_HOVER_BOT,
-                        theme::TEXT_DARK,
+                        theme::p().grad_cyan_top,
+                        theme::p().grad_cyan_bot,
+                        theme::p().grad_cyan_hover_top,
+                        theme::p().grad_cyan_hover_bot,
+                        theme::p().text_dark,
                         not_busy,
                     )
                 } else {
                     (
                         ActionId::ToggleWholeDiskProtect,
                         format!("Korumayı durdur ({} Bölüm)", siblings.len()),
-                        theme::GRAD_AMBER_TOP,
-                        theme::GRAD_AMBER_BOT,
-                        theme::GRAD_AMBER_HOVER_TOP,
-                        theme::GRAD_AMBER_HOVER_BOT,
-                        theme::TEXT_DARK,
+                        theme::p().grad_amber_top,
+                        theme::p().grad_amber_bot,
+                        theme::p().grad_amber_hover_top,
+                        theme::p().grad_amber_hover_bot,
+                        theme::p().text_dark,
                         not_busy,
                     )
                 }
@@ -1825,22 +1979,22 @@ fn render_tab_protect(
                 (
                     ActionId::ToggleProtect,
                     "Korumayı durdur".to_string(),
-                    theme::GRAD_AMBER_TOP,
-                    theme::GRAD_AMBER_BOT,
-                    theme::GRAD_AMBER_HOVER_TOP,
-                    theme::GRAD_AMBER_HOVER_BOT,
-                    theme::TEXT_DARK,
+                    theme::p().grad_amber_top,
+                    theme::p().grad_amber_bot,
+                    theme::p().grad_amber_hover_top,
+                    theme::p().grad_amber_hover_bot,
+                    theme::p().text_dark,
                     not_busy && !d.is_efi_or_reserved,
                 )
             } else {
                 (
                     ActionId::ToggleProtect,
                     "Korumayı başlat".to_string(),
-                    theme::GRAD_CYAN_TOP,
-                    theme::GRAD_CYAN_BOT,
-                    theme::GRAD_CYAN_HOVER_TOP,
-                    theme::GRAD_CYAN_HOVER_BOT,
-                    theme::TEXT_DARK,
+                    theme::p().grad_cyan_top,
+                    theme::p().grad_cyan_bot,
+                    theme::p().grad_cyan_hover_top,
+                    theme::p().grad_cyan_hover_bot,
+                    theme::p().text_dark,
                     not_busy && !d.is_efi_or_reserved,
                 )
             };
@@ -1868,11 +2022,11 @@ fn render_tab_protect(
                 btn_w as f32,
                 btn_h as f32,
                 scalef(12.0, dpi),
-                theme::BTN_DISABLED,
+                theme::p().btn_disabled,
             );
         }
 
-        let txt_col = if cta_enabled { cta_fg } else { theme::TEXT_MUTED };
+        let txt_col = if cta_enabled { cta_fg } else { theme::p().text_muted };
         let p_rad = scalef(7.0, dpi);
         let approx_text_offset = scale(74, dpi);
         let p_cx = (btn_x + btn_w / 2 - approx_text_offset) as f32;
@@ -1927,9 +2081,9 @@ fn render_tab_protect(
             };
         let sec_hov = sec_enabled && state.hovered_action == Some(sec_action);
         let sec_col = if sec_hov {
-            theme::ACCENT_CYAN
+            theme::p().accent_cyan
         } else {
-            theme::TEXT_SECONDARY
+            theme::p().text_secondary
         };
         if draw_scan_glyph {
             canvas.draw_scan_icon(
@@ -1984,7 +2138,7 @@ fn render_tab_protect(
             scale(36, dpi) as f32,
             scalef(24.0, dpi),
             true,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             true,
             true,
         );
@@ -1996,7 +2150,7 @@ fn render_tab_protect(
             scale(22, dpi) as f32,
             scalef(12.0, dpi),
             false,
-            theme::TEXT_SECONDARY,
+            theme::p().text_secondary,
             true,
             true,
         );
@@ -2013,16 +2167,16 @@ fn render_tab_protect(
             scale(20, dpi) as f32,
             scalef(11.0, dpi),
             false,
-            theme::ACCENT_CYAN,
+            theme::p().accent_cyan,
             true,
             true,
         );
     } else if let Some(last) = state.logs.back() {
         let col = match last.tone {
-            LogTone::Info => theme::TEXT_MUTED,
-            LogTone::Success => theme::SUCCESS_GREEN,
-            LogTone::Warn => theme::WARN_AMBER,
-            LogTone::Error => theme::DANGER_RED,
+            LogTone::Info => theme::p().text_muted,
+            LogTone::Success => theme::p().success_green,
+            LogTone::Warn => theme::p().warn_amber,
+            LogTone::Error => theme::p().danger_red,
         };
         canvas.draw_text_ellipsis(
             &last.text,
@@ -2066,7 +2220,7 @@ fn render_tab_disks(
         scale(24, dpi) as f32,
         scalef(12.0, dpi),
         true,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
@@ -2080,10 +2234,10 @@ fn render_tab_disks(
         scale(25, dpi),
         "Yenile",
         ActionId::Refresh,
-        theme::BTN_SEC_BG,
-        theme::BTN_SEC_HOVER,
-        theme::TEXT_PRIMARY,
-        theme::BORDER_CARD,
+        theme::p().btn_sec_bg,
+        theme::p().btn_sec_hover,
+        theme::p().text_primary,
+        theme::p().border_card,
         !state.busy,
         scalef(11.0, dpi),
         scalef(6.0, dpi),
@@ -2101,7 +2255,7 @@ fn render_tab_disks(
             card_w as f32,
             scale(96, dpi) as f32,
             scalef(10.0, dpi),
-            theme::BG_CARD,
+            theme::p().bg_card,
         );
         canvas.draw_text(
             "Takılı harici USB veya HDD bulunamadı.",
@@ -2111,7 +2265,7 @@ fn render_tab_disks(
             scale(96, dpi) as f32,
             scalef(12.5, dpi),
             false,
-            theme::TEXT_MUTED,
+            theme::p().text_muted,
             true,
             true,
         );
@@ -2138,16 +2292,16 @@ fn render_tab_disks(
         let selected = idx == state.selected_idx;
         let hovered = state.hovered_action == Some(ActionId::SelectDrive(idx));
         let bg = if selected {
-            theme::BG_CARD_SELECTED
+            theme::p().bg_card_selected
         } else if hovered {
-            theme::BG_CARD_HOVER
+            theme::p().bg_card_hover
         } else {
-            theme::BG_CARD
+            theme::p().bg_card
         };
         let border = if selected {
-            theme::BORDER_ACTIVE
+            theme::p().border_active
         } else {
-            theme::BORDER_SUBTLE
+            theme::p().border_subtle
         };
 
         canvas.fill_round_rect(
@@ -2171,13 +2325,13 @@ fn render_tab_disks(
         let mode = classify_protection_mode(d);
         let (st_bg, st_fg, st_txt) = match mode {
             ProtectionMode::ProtectedGptPortable | ProtectionMode::ProtectedMbrLocal => {
-                (theme::STATUS_ON_BG, theme::STATUS_ON_FG, "Korumalı")
+                (theme::p().status_on_bg, theme::p().status_on_fg, "Korumalı")
             }
             ProtectionMode::ProtectedAclOnly | ProtectionMode::PendingRemount => {
-                (theme::STATUS_WAIT_BG, theme::STATUS_WAIT_FG, "Beklemede")
+                (theme::p().status_wait_bg, theme::p().status_wait_fg, "Beklemede")
             }
             ProtectionMode::WritableMaintenance => {
-                (theme::STATUS_OFF_BG, theme::STATUS_OFF_FG, "Devre dışı")
+                (theme::p().status_off_bg, theme::p().status_off_fg, "Devre dışı")
             }
         };
 
@@ -2212,7 +2366,7 @@ fn render_tab_disks(
             scale(20, dpi) as f32,
             scalef(13.0, dpi),
             true,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             false,
             true,
         );
@@ -2233,7 +2387,7 @@ fn render_tab_disks(
             scale(18, dpi) as f32,
             scalef(11.0, dpi),
             false,
-            theme::TEXT_SECONDARY,
+            theme::p().text_secondary,
             false,
             true,
         );
@@ -2247,7 +2401,7 @@ fn render_tab_disks(
             bar_w as f32,
             bar_h as f32,
             scalef(2.5, dpi),
-            theme::BORDER_SUBTLE,
+            theme::p().border_subtle,
         );
         if d.total_bytes > 0 {
             let ratio = (d.used_bytes() as f64 / d.total_bytes as f64).clamp(0.03, 1.0);
@@ -2257,7 +2411,7 @@ fn render_tab_disks(
                 (bar_w as f64 * ratio) as f32,
                 bar_h as f32,
                 scalef(2.5, dpi),
-                theme::CTA_SKY,
+                theme::p().cta_sky,
             );
         }
 
@@ -2282,7 +2436,7 @@ fn render_tab_disks(
                 scale(16, dpi) as f32,
                 scalef(10.0, dpi),
                 true,
-                theme::TEXT_MUTED,
+                theme::p().text_muted,
                 false,
                 true,
             );
@@ -2312,15 +2466,15 @@ fn render_tab_disks(
                     cw,
                     ph,
                     &chip,
-                    if is_curr { theme::ACCENT_CYAN_SOFT } else { theme::BG_CARD },
+                    if is_curr { theme::p().accent_cyan_soft } else { theme::p().bg_card },
                     if p.is_efi_or_boot_helper {
-                        theme::SUCCESS_GREEN
+                        theme::p().success_green
                     } else if is_curr {
-                        theme::ACCENT_CYAN
+                        theme::p().accent_cyan
                     } else {
-                        theme::TEXT_SECONDARY
+                        theme::p().text_secondary
                     },
-                    if is_curr { theme::BORDER_ACTIVE } else { theme::BORDER_SUBTLE },
+                    if is_curr { theme::p().border_active } else { theme::p().border_subtle },
                     scalef(9.5, dpi),
                     scalef(6.0, dpi),
                     true,
@@ -2355,7 +2509,7 @@ fn render_tab_tools(
         scale(22, dpi) as f32,
         scalef(12.0, dpi),
         true,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
@@ -2364,6 +2518,12 @@ fn render_tab_tools(
     let writable = sel.as_ref().map(|d| !d.volume_is_read_only).unwrap_or(false);
     let has_manifest = sel.as_ref().map(|d| d.has_manifest).unwrap_or(false);
     let has_vaccine = sel.as_ref().map(|d| d.has_autorun_vaccine).unwrap_or(false);
+    let q_count = sel.as_ref().map(|d| d.quarantine_count).unwrap_or(0);
+    let clean_desc = if q_count > 0 {
+        format!("{q_count} öğe karantinada • Gizli klasörleri açar / şüphelileri taşır")
+    } else {
+        "Gizlenen klasörleri açar, şüphelileri karantinaya alır".to_string()
+    };
 
     let items: [(&str, &str, &str, ActionId, bool); 5] = [
         (
@@ -2382,14 +2542,14 @@ fn render_tab_tools(
         ),
         (
             "Kısayol & Autorun Tara",
-            "Gizli klasörleri ve zararlı .lnk/.vbs dosyalarını tarar",
+            "Gizli klasörleri ve UTF-16 .lnk/.vbs dosyalarını tarar",
             "Tara",
             ActionId::ScanThreats,
             not_busy,
         ),
         (
             "Karantina ve Temizlik",
-            "Gizlenen klasörleri açar, şüphelileri karantinaya alır",
+            &clean_desc,
             "Temizle",
             ActionId::CleanThreats,
             not_busy && writable,
@@ -2416,7 +2576,7 @@ fn render_tab_tools(
             card_w as f32,
             card_h as f32,
             scalef(10.0, dpi),
-            theme::BG_CARD,
+            theme::p().bg_card,
         );
         canvas.draw_round_rect(
             pad as f32,
@@ -2424,7 +2584,7 @@ fn render_tab_tools(
             card_w as f32,
             card_h as f32,
             scalef(10.0, dpi),
-            theme::BORDER_SUBTLE,
+            theme::p().border_subtle,
             1.0,
         );
 
@@ -2432,7 +2592,11 @@ fn render_tab_tools(
         let btn_h = scale(31, dpi);
         let btn_x = pad + card_w - scale(14, dpi) - btn_w;
         let btn_y = cy + (card_h - btn_h) / 2;
-        let text_w = btn_x - (pad + scale(14, dpi)) - scale(10, dpi);
+        let show_q_btn = *action == ActionId::CleanThreats && q_count > 0;
+        let q_btn_w = scale(80, dpi);
+        let q_btn_x = btn_x - scale(8, dpi) - q_btn_w;
+        let text_right = if show_q_btn { q_btn_x } else { btn_x };
+        let text_w = text_right - (pad + scale(14, dpi)) - scale(10, dpi);
 
         canvas.draw_text_display(
             title,
@@ -2442,7 +2606,7 @@ fn render_tab_tools(
             scale(20, dpi) as f32,
             scalef(13.0, dpi),
             true,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             false,
             true,
         );
@@ -2454,10 +2618,31 @@ fn render_tab_tools(
             scale(18, dpi) as f32,
             scalef(11.0, dpi),
             false,
-            theme::TEXT_SECONDARY,
+            theme::p().text_secondary,
             false,
             true,
         );
+
+        if show_q_btn {
+            draw_pill_btn(
+                canvas,
+                &mut state.hitboxes,
+                state.hovered_action,
+                q_btn_x,
+                btn_y,
+                q_btn_w,
+                btn_h,
+                "Karantina",
+                ActionId::ManageQuarantine,
+                theme::p().btn_sec_bg,
+                theme::p().btn_sec_hover,
+                theme::p().warn_amber,
+                theme::p().border_card,
+                not_busy && writable,
+                scalef(10.5, dpi),
+                scalef(7.0, dpi),
+            );
+        }
 
         draw_pill_btn(
             canvas,
@@ -2469,14 +2654,14 @@ fn render_tab_tools(
             btn_h,
             btn_lbl,
             *action,
-            theme::BTN_SEC_BG,
-            theme::BTN_SEC_HOVER,
+            theme::p().btn_sec_bg,
+            theme::p().btn_sec_hover,
             if *action == ActionId::ApplyVaccine && has_vaccine {
-                theme::SUCCESS_GREEN
+                theme::p().success_green
             } else {
-                theme::TEXT_PRIMARY
+                theme::p().text_primary
             },
-            theme::BORDER_CARD,
+            theme::p().border_card,
             *enabled,
             scalef(11.0, dpi),
             scalef(7.0, dpi),
@@ -2503,7 +2688,7 @@ fn render_tab_logs(
         scale(22, dpi) as f32,
         scalef(12.0, dpi),
         true,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
@@ -2517,7 +2702,7 @@ fn render_tab_logs(
         panel_w as f32,
         panel_h as f32,
         scalef(11.0, dpi),
-        theme::BG_CARD,
+        theme::p().bg_card,
     );
     canvas.draw_round_rect(
         pad as f32,
@@ -2525,7 +2710,7 @@ fn render_tab_logs(
         panel_w as f32,
         panel_h as f32,
         scalef(11.0, dpi),
-        theme::BORDER_SUBTLE,
+        theme::p().border_subtle,
         1.0,
     );
 
@@ -2538,10 +2723,10 @@ fn render_tab_logs(
     for (i, entry) in entries.into_iter().rev().enumerate() {
         let ry = panel_y + scale(12, dpi) + (i as i32) * row_h;
         let col = match entry.tone {
-            LogTone::Info => theme::ACCENT_CYAN,
-            LogTone::Success => theme::SUCCESS_GREEN,
-            LogTone::Warn => theme::WARN_AMBER,
-            LogTone::Error => theme::DANGER_RED,
+            LogTone::Info => theme::p().accent_cyan,
+            LogTone::Success => theme::p().success_green,
+            LogTone::Warn => theme::p().warn_amber,
+            LogTone::Error => theme::p().danger_red,
         };
         canvas.fill_ellipse(
             (pad + inner_pad) as f32,
@@ -2558,7 +2743,7 @@ fn render_tab_logs(
             row_h as f32,
             scalef(11.5, dpi),
             false,
-            theme::TEXT_PRIMARY,
+            theme::p().text_primary,
             false,
             true,
         );
@@ -2584,24 +2769,24 @@ fn render_tab_settings(
         scale(22, dpi) as f32,
         scalef(12.0, dpi),
         true,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
 
     let card_w = w - pad * 2;
-    let card_h = scale(70, dpi);
-    let gap = scale(11, dpi);
-    let mut cy = hdr_y + scale(32, dpi);
+    let card_h = scale(58, dpi);
+    let gap = scale(8, dpi);
+    let mut cy = hdr_y + scale(28, dpi);
 
-    // Card 1: NTFS ACL toggle switch (animated)
+    // Card 0: 3 Corporate Theme Selector
     canvas.fill_round_rect(
         pad as f32,
         cy as f32,
         card_w as f32,
         card_h as f32,
         scalef(10.0, dpi),
-        theme::BG_CARD,
+        theme::p().bg_card,
     );
     canvas.draw_round_rect(
         pad as f32,
@@ -2609,7 +2794,124 @@ fn render_tab_settings(
         card_w as f32,
         card_h as f32,
         scalef(10.0, dpi),
-        theme::BORDER_SUBTLE,
+        theme::p().border_subtle,
+        1.0,
+    );
+    let pill_w = scale(74, dpi);
+    let pill_h = scale(28, dpi);
+    let pill_gap = scale(6, dpi);
+    let pills_total = pill_w * 3 + pill_gap * 2;
+    let pills_x0 = pad + card_w - scale(14, dpi) - pills_total;
+    let pills_y = cy + (card_h - pill_h) / 2;
+    canvas.draw_text_display(
+        "Arayüz Teması",
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(10, dpi)) as f32,
+        (pills_x0 - pad - scale(20, dpi)) as f32,
+        scale(19, dpi) as f32,
+        scalef(13.0, dpi),
+        true,
+        theme::p().text_primary,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        "3 kurumsal renk teması",
+        (pad + scale(14, dpi)) as f32,
+        (cy + scale(32, dpi)) as f32,
+        (pills_x0 - pad - scale(20, dpi)) as f32,
+        scale(17, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        theme::p().text_secondary,
+        false,
+        true,
+    );
+    let cur_theme = theme::active_theme();
+    for (ti, &tid) in ThemeId::ALL.iter().enumerate() {
+        let px = pills_x0 + (ti as i32) * (pill_w + pill_gap);
+        let selected = cur_theme == tid;
+        let hovered = state.hovered_action == Some(ActionId::SelectTheme(tid));
+        let bg = if selected {
+            theme::p().bg_card_selected
+        } else if hovered {
+            theme::p().btn_sec_hover
+        } else {
+            theme::p().btn_sec_bg
+        };
+        let border = if selected {
+            theme::p().border_active
+        } else {
+            theme::p().border_card
+        };
+        canvas.fill_round_rect(
+            px as f32,
+            pills_y as f32,
+            pill_w as f32,
+            pill_h as f32,
+            scalef(7.0, dpi),
+            bg,
+        );
+        canvas.draw_round_rect(
+            px as f32,
+            pills_y as f32,
+            pill_w as f32,
+            pill_h as f32,
+            scalef(7.0, dpi),
+            border,
+            if selected { 1.25 } else { 1.0 },
+        );
+        let dot = scale(8, dpi);
+        canvas.fill_ellipse(
+            (px + scale(8, dpi)) as f32,
+            (pills_y + (pill_h - dot) / 2) as f32,
+            dot as f32,
+            dot as f32,
+            tid.swatch_argb(),
+        );
+        canvas.draw_text_display(
+            tid.label(),
+            (px + scale(20, dpi)) as f32,
+            pills_y as f32,
+            (pill_w - scale(23, dpi)) as f32,
+            pill_h as f32,
+            scalef(10.5, dpi),
+            selected,
+            if selected {
+                theme::p().text_primary
+            } else {
+                theme::p().text_secondary
+            },
+            false,
+            true,
+        );
+        state.hitboxes.push(HitBox {
+            x: px,
+            y: pills_y,
+            w: pill_w,
+            h: pill_h,
+            action: ActionId::SelectTheme(tid),
+            enabled: true,
+        });
+    }
+
+    // Card 1: NTFS ACL toggle switch (animated)
+    cy += card_h + gap;
+    canvas.fill_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::p().bg_card,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        cy as f32,
+        card_w as f32,
+        card_h as f32,
+        scalef(10.0, dpi),
+        theme::p().border_subtle,
         1.0,
     );
     let sw_w = scale(40, dpi);
@@ -2619,24 +2921,24 @@ fn render_tab_settings(
     canvas.draw_text_display(
         "NTFS Ek İzin Kilidi (ACL)",
         (pad + scale(14, dpi)) as f32,
-        (cy + scale(13, dpi)) as f32,
+        (cy + scale(10, dpi)) as f32,
         (sw_x - pad - scale(24, dpi)) as f32,
-        scale(20, dpi) as f32,
+        scale(19, dpi) as f32,
         scalef(13.0, dpi),
         true,
-        theme::TEXT_PRIMARY,
+        theme::p().text_primary,
         false,
         true,
     );
     canvas.draw_text_ellipsis(
         "NTFS bölümlerde kök dizin yazma ve silme ACL kilidi uygular",
         (pad + scale(14, dpi)) as f32,
-        (cy + scale(37, dpi)) as f32,
+        (cy + scale(32, dpi)) as f32,
         (sw_x - pad - scale(24, dpi)) as f32,
-        scale(18, dpi) as f32,
-        scalef(11.0, dpi),
+        scale(17, dpi) as f32,
+        scalef(10.5, dpi),
         false,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
@@ -2665,7 +2967,7 @@ fn render_tab_settings(
         card_w as f32,
         card_h as f32,
         scalef(10.0, dpi),
-        theme::BG_CARD,
+        theme::p().bg_card,
     );
     canvas.draw_round_rect(
         pad as f32,
@@ -2673,7 +2975,7 @@ fn render_tab_settings(
         card_w as f32,
         card_h as f32,
         scalef(10.0, dpi),
-        theme::BORDER_SUBTLE,
+        theme::p().border_subtle,
         1.0,
     );
     let btn_w = scale(98, dpi);
@@ -2690,7 +2992,7 @@ fn render_tab_settings(
                 format!("Yönetici PIN Kilidi ({letter}:\\ Gömülü)"),
                 "PIN sürücüye gömülü — tüm bilgisayarlarda kilit açılırken sorulur",
                 "Yönet",
-                theme::ACCENT_CYAN,
+                theme::p().accent_cyan,
             ),
             EffectivePin::Active {
                 source: PinSource::ExeDirectory,
@@ -2699,7 +3001,7 @@ fn render_tab_settings(
                 "Yönetici PIN Kilidi (Taşınabilir)".to_string(),
                 "Taşınabilir PIN aktif — EXE ile taşınan tüm sistemlerde sorulur",
                 "Yönet",
-                theme::ACCENT_CYAN,
+                theme::p().accent_cyan,
             ),
             EffectivePin::Active {
                 source: PinSource::LocalPc,
@@ -2708,19 +3010,19 @@ fn render_tab_settings(
                 "Yönetici PIN Kilidi (Bu PC)".to_string(),
                 "Yerel PIN aktif — seçili sürücü kilitlenince diske de gömülür",
                 "Yönet",
-                theme::ACCENT_CYAN,
+                theme::p().accent_cyan,
             ),
             EffectivePin::Corrupted { .. } => (
                 "Yönetici PIN Kilidi (Kayıt Bozuk)".to_string(),
                 "Sürücüdeki PIN dosyası bozuk; güvenlik gereği kilit açılamaz",
                 "Yönet",
-                theme::DANGER_RED,
+                theme::p().danger_red,
             ),
             EffectivePin::None => (
                 "Yönetici PIN Kilidi".to_string(),
                 "Belirlenince sürücüye gömülür; tüm PC'lerde korumayı kilitler",
                 "PIN Ekle",
-                theme::TEXT_PRIMARY,
+                theme::p().text_primary,
             ),
         };
     canvas.draw_text_display(
@@ -2731,7 +3033,7 @@ fn render_tab_settings(
         scale(20, dpi) as f32,
         scalef(13.0, dpi),
         true,
-        theme::TEXT_PRIMARY,
+        theme::p().text_primary,
         false,
         true,
     );
@@ -2743,7 +3045,7 @@ fn render_tab_settings(
         scale(18, dpi) as f32,
         scalef(11.0, dpi),
         false,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
@@ -2757,10 +3059,10 @@ fn render_tab_settings(
         btn_h,
         pin_btn_label,
         ActionId::PinSettings,
-        theme::BTN_SEC_BG,
-        theme::BTN_SEC_HOVER,
+        theme::p().btn_sec_bg,
+        theme::p().btn_sec_hover,
         pin_btn_color,
-        theme::BORDER_CARD,
+        theme::p().border_card,
         !state.busy,
         scalef(11.0, dpi),
         scalef(7.0, dpi),
@@ -2774,7 +3076,7 @@ fn render_tab_settings(
         card_w as f32,
         card_h as f32,
         scalef(10.0, dpi),
-        theme::BG_CARD,
+        theme::p().bg_card,
     );
     canvas.draw_round_rect(
         pad as f32,
@@ -2782,7 +3084,7 @@ fn render_tab_settings(
         card_w as f32,
         card_h as f32,
         scalef(10.0, dpi),
-        theme::BORDER_SUBTLE,
+        theme::p().border_subtle,
         1.0,
     );
     let btn_y3 = cy + (card_h - btn_h) / 2;
@@ -2794,7 +3096,7 @@ fn render_tab_settings(
         scale(20, dpi) as f32,
         scalef(13.0, dpi),
         true,
-        theme::TEXT_PRIMARY,
+        theme::p().text_primary,
         false,
         true,
     );
@@ -2806,7 +3108,7 @@ fn render_tab_settings(
         scale(18, dpi) as f32,
         scalef(10.5, dpi),
         false,
-        theme::TEXT_SECONDARY,
+        theme::p().text_secondary,
         false,
         true,
     );
@@ -2820,10 +3122,10 @@ fn render_tab_settings(
         btn_h,
         "Kontrol Et",
         ActionId::CheckUpdates,
-        theme::BTN_SEC_BG,
-        theme::BTN_SEC_HOVER,
-        theme::TEXT_PRIMARY,
-        theme::BORDER_CARD,
+        theme::p().btn_sec_bg,
+        theme::p().btn_sec_hover,
+        theme::p().text_primary,
+        theme::p().border_card,
         !state.busy,
         scalef(11.0, dpi),
         scalef(7.0, dpi),
@@ -2831,14 +3133,14 @@ fn render_tab_settings(
 
     // Card 4: Clear System Policy & Compatibility Info
     cy += card_h + gap;
-    let info_h = scale(80, dpi);
+    let info_h = scale(72, dpi);
     canvas.fill_round_rect(
         pad as f32,
         cy as f32,
         card_w as f32,
         info_h as f32,
         scalef(10.0, dpi),
-        theme::BG_CARD,
+        theme::p().bg_card,
     );
     canvas.draw_round_rect(
         pad as f32,
@@ -2846,7 +3148,7 @@ fn render_tab_settings(
         card_w as f32,
         info_h as f32,
         scalef(10.0, dpi),
-        theme::BORDER_SUBTLE,
+        theme::p().border_subtle,
         1.0,
     );
     canvas.draw_text_display(
@@ -2857,7 +3159,7 @@ fn render_tab_settings(
         scale(20, dpi) as f32,
         scalef(13.0, dpi),
         true,
-        theme::TEXT_PRIMARY,
+        theme::p().text_primary,
         false,
         true,
     );
@@ -2869,7 +3171,7 @@ fn render_tab_settings(
         scale(18, dpi) as f32,
         scalef(11.0, dpi),
         true,
-        theme::SUCCESS_GREEN,
+        theme::p().success_green,
         false,
         true,
     );
@@ -2881,7 +3183,7 @@ fn render_tab_settings(
         scale(18, dpi) as f32,
         scalef(10.5, dpi),
         false,
-        theme::TEXT_MUTED,
+        theme::p().text_muted,
         false,
         true,
     );
@@ -2893,8 +3195,8 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
     let nav_h = scale(54, dpi);
     let nav_y = h - footer_h - nav_h;
 
-    canvas.fill_rect(0.0, nav_y as f32, w as f32, (nav_h + footer_h) as f32, theme::BG_NAV);
-    canvas.fill_rect(0.0, nav_y as f32, w as f32, 1.0, theme::BORDER_SUBTLE);
+    canvas.fill_rect(0.0, nav_y as f32, w as f32, (nav_h + footer_h) as f32, theme::p().bg_nav);
+    canvas.fill_rect(0.0, nav_y as f32, w as f32, 1.0, theme::p().border_subtle);
 
     let tabs = [
         NavTab::Protect,
@@ -2918,7 +3220,7 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
         ind_w as f32,
         scalef(2.6, dpi),
         1.3,
-        theme::ACCENT_CYAN,
+        theme::p().accent_cyan,
     );
 
     for (i, &tab) in tabs.iter().enumerate() {
@@ -2936,7 +3238,7 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
                 box_w as f32,
                 box_h as f32,
                 scalef(10.0, dpi),
-                theme::BG_NAV_ACTIVE,
+                theme::p().bg_nav_active,
             );
         } else if hovered {
             canvas.fill_round_rect(
@@ -2945,16 +3247,16 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
                 box_w as f32,
                 box_h as f32,
                 scalef(10.0, dpi),
-                theme::BTN_SEC_BG,
+                theme::p().btn_sec_bg,
             );
         }
 
         let icon_col = if active {
-            theme::ACCENT_CYAN
+            theme::p().accent_cyan
         } else if hovered {
-            theme::TEXT_PRIMARY
+            theme::p().text_primary
         } else {
-            theme::NAV_ICON_MUTED
+            theme::p().nav_icon_muted
         };
 
         match tab {
@@ -2989,7 +3291,7 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
         (h - footer_h) as f32,
         w as f32,
         1.0,
-        theme::BORDER_SUBTLE,
+        theme::p().border_subtle,
     );
     canvas.draw_text_mono(
         &format!("USB HDD DISK SECURITY X  •  v{APP_VERSION}"),
@@ -2999,7 +3301,7 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
         footer_h as f32,
         scalef(9.5, dpi),
         false,
-        theme::TEXT_MUTED,
+        theme::p().text_muted,
         true,
         true,
     );
@@ -3012,7 +3314,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
     let dpi = state.dpi;
     state.hitboxes.clear();
 
-    canvas.fill_rect(0.0, 0.0, w as f32, h as f32, theme::BG_OVERLAY);
+    canvas.fill_rect(0.0, 0.0, w as f32, h as f32, theme::p().bg_overlay);
 
     let card_w = (w - scale(44, dpi)).min(scale(420, dpi));
     let card_h = if m.failed_error.is_some() {
@@ -3029,7 +3331,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         card_w as f32,
         card_h as f32,
         scalef(13.0, dpi),
-        theme::BG_CARD,
+        theme::p().bg_card,
     );
     canvas.draw_round_rect(
         cx as f32,
@@ -3037,7 +3339,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         card_w as f32,
         card_h as f32,
         scalef(13.0, dpi),
-        theme::BORDER_ACTIVE,
+        theme::p().border_active,
         1.3,
     );
 
@@ -3056,7 +3358,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         scale(20, dpi) as f32,
         scalef(14.5, dpi),
         true,
-        theme::TEXT_PRIMARY,
+        theme::p().text_primary,
         false,
         true,
     );
@@ -3067,9 +3369,9 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         scale(128, dpi),
         scale(18, dpi),
         &format!("v{APP_VERSION} -> v{}", m.release.version),
-        theme::ACCENT_CYAN_SOFT,
-        theme::ACCENT_CYAN,
-        theme::BORDER_BANNER_CYAN,
+        theme::p().accent_cyan_soft,
+        theme::p().accent_cyan,
+        theme::p().border_banner_cyan,
         scalef(10.0, dpi),
         scalef(5.0, dpi),
         true,
@@ -3085,9 +3387,9 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         scalef(11.5, dpi),
         false,
         if m.failed_error.is_some() {
-            theme::DANGER_RED
+            theme::p().danger_red
         } else {
-            theme::TEXT_SECONDARY
+            theme::p().text_secondary
         },
         false,
         true,
@@ -3102,7 +3404,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
         bar_w as f32,
         bar_h as f32,
         scalef(4.5, dpi),
-        theme::BORDER_SUBTLE,
+        theme::p().border_subtle,
     );
     let ratio = if m.failed_error.is_some() {
         0.0
@@ -3119,8 +3421,8 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             fill_w,
             bar_h as f32,
             scalef(4.5, dpi),
-            theme::GRAD_CYAN_HOVER_TOP,
-            theme::GRAD_CYAN_BOT,
+            theme::p().grad_cyan_hover_top,
+            theme::p().grad_cyan_bot,
         );
     }
 
@@ -3133,7 +3435,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             scale(48, dpi) as f32,
             scalef(10.5, dpi),
             false,
-            theme::TEXT_SECONDARY,
+            theme::p().text_secondary,
             false,
             false,
         );
@@ -3154,9 +3456,9 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             btn_h,
             "Tekrar Dene",
             ActionId::RetryMandatoryUpdate,
-            theme::CTA_SKY,
-            theme::CTA_SKY_HOVER,
-            theme::TEXT_DARK,
+            theme::p().cta_sky,
+            theme::p().cta_sky_hover,
+            theme::p().text_dark,
             0,
             true,
             scalef(12.0, dpi),
@@ -3172,10 +3474,10 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             btn_h,
             "Çıkış",
             ActionId::ExitApp,
-            theme::BTN_SEC_BG,
-            theme::BTN_SEC_HOVER,
-            theme::TEXT_PRIMARY,
-            theme::BORDER_CARD,
+            theme::p().btn_sec_bg,
+            theme::p().btn_sec_hover,
+            theme::p().text_primary,
+            theme::p().border_card,
             true,
             scalef(12.0, dpi),
             scalef(8.0, dpi),
@@ -3189,7 +3491,7 @@ fn render_mandatory_update_overlay(state: &mut AppState, canvas: &GpCanvas, w: i
             scale(20, dpi) as f32,
             scalef(10.5, dpi),
             false,
-            theme::TEXT_MUTED,
+            theme::p().text_muted,
             false,
             true,
         );
@@ -3207,7 +3509,7 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         return;
     };
 
-    canvas.fill_rect_gradient(0.0, 0.0, w as f32, h as f32, theme::BG_TOP, theme::BG_BOTTOM);
+    canvas.fill_rect_gradient(0.0, 0.0, w as f32, h as f32, theme::p().bg_top, theme::p().bg_bottom);
 
     let pad = scale(22, dpi);
     let body_top = render_header_and_banner(state, &canvas, w, pad);
@@ -3236,7 +3538,7 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
             0.5,
             w as f32 - 1.0,
             h as f32 - 1.0,
-            theme::with_alpha(theme::BORDER_CARD, 190),
+            theme::with_alpha(theme::p().border_card, 190),
             1.0,
         );
     }
@@ -3589,6 +3891,7 @@ pub fn run_gui() -> Result<(), String> {
     }
 
     let settings = load_settings();
+    theme::set_active_theme(settings.theme);
     let init_acl_pos = if settings.enable_ntfs_acl_on_protect {
         1.0
     } else {

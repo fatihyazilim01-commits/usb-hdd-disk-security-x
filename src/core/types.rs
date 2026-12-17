@@ -174,6 +174,7 @@ pub struct DriveInfo {
     pub has_autorun_vaccine: bool,
     pub ntfs_acl_locked: bool,
     pub has_drive_pin: bool,
+    pub quarantine_count: usize,
     pub disk_partition_count: usize,
     pub disk_partitions: Vec<PhysicalPartitionSummary>,
     pub is_multiboot_disk: bool,
@@ -265,6 +266,15 @@ pub struct CleanReport {
     pub unhidden_folders: usize,
     pub quarantined_files: usize,
     pub quarantine_dir: Option<String>,
+    pub skipped_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuarantineItem {
+    pub quarantined_path: String,
+    pub original_path: String,
+    pub original_name: String,
+    pub batch_ts: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
