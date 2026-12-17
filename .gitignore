@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+*.bak
+*.new
+*.log
+PROMT.TXT

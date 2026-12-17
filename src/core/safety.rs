@@ -1,0 +1,189 @@
+use crate::core::types::{BusKind, DriveInfo, PartitionStyle, ProtectionMode};
+
+/// GPT Basic Data Partition read-only attribute bit (bit 60).
+pub const GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY: u64 = 0x1000_0000_0000_0000;
+
+/// GPT Disk attribute bit for read-only disk state (`DISK_ATTRIBUTE_READ_ONLY`).
+pub const DISK_ATTRIBUTE_READ_ONLY: u64 = 0x0000_0000_0000_0002;
+
+/// EFI System Partition GUID bytes (little-endian Data1/Data2/Data3 + Data4):
+/// `{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}`
+pub const EFI_SYSTEM_PARTITION_GUID_BYTES: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// Microsoft Reserved Partition GUID bytes:
+/// `{E3C9E316-0B5C-4DB8-817D-F92DF00215AE}`
+pub const MICROSOFT_RESERVED_GUID_BYTES: [u8; 16] = [
+    0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE,
+];
+
+pub fn is_protected_gpt_type_guid(guid_bytes: &[u8; 16]) -> bool {
+    *guid_bytes == EFI_SYSTEM_PARTITION_GUID_BYTES || *guid_bytes == MICROSOFT_RESERVED_GUID_BYTES
+}
+
+pub fn can_display_drive(drive: &DriveInfo) -> bool {
+    if drive.is_system_drive || drive.same_disk_as_system {
+        return false;
+    }
+    drive.is_removable || matches!(drive.bus_kind, BusKind::Usb | BusKind::Sd | BusKind::Mmc)
+}
+
+pub fn validate_toggle_allowed(drive: &DriveInfo) -> Result<(), String> {
+    if drive.is_system_drive || drive.same_disk_as_system {
+        return Err(
+            "Güvenlik kilidi: Windows sistem diski veya sistemle aynı fiziksel diskteki bölümler değiştirilemez."
+                .to_string(),
+        );
+    }
+    if drive.is_efi_or_reserved {
+        return Err(
+            "Güvenlik kilidi: EFI / Microsoft Reserved / Ventoy EFI önyükleme bölümü değiştirilemez."
+                .to_string(),
+        );
+    }
+    if !(drive.is_removable || matches!(drive.bus_kind, BusKind::Usb | BusKind::Sd | BusKind::Mmc))
+    {
+        return Err(
+            "Güvenlik kilidi: Sadece USB, SD/MMC veya çıkarılabilir harici diskler korunabilir."
+                .to_string(),
+        );
+    }
+    if drive.partition_style == PartitionStyle::Raw || drive.partition_style == PartitionStyle::Unknown
+    {
+        return Err(
+            "Disk bölüm tablosu okunamadı veya RAW durumda; işlem güvenlik nedeniyle durduruldu."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Sets or clears bit 60 (`GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY`) while preserving all other 63 bits.
+pub fn toggle_gpt_readonly_bit(attrs: u64, enable: bool) -> u64 {
+    if enable {
+        attrs | GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY
+    } else {
+        attrs & !GPT_BASIC_DATA_ATTRIBUTE_READ_ONLY
+    }
+}
+
+pub fn classify_protection_mode(drive: &DriveInfo) -> ProtectionMode {
+    match drive.partition_style {
+        PartitionStyle::Gpt => {
+            if drive.gpt_read_only_flag && drive.volume_is_read_only {
+                ProtectionMode::ProtectedGptPortable
+            } else if drive.gpt_read_only_flag && !drive.volume_is_read_only {
+                ProtectionMode::PendingRemount
+            } else if !drive.gpt_read_only_flag && drive.volume_is_read_only {
+                ProtectionMode::PendingRemount
+            } else if drive.ntfs_acl_locked {
+                ProtectionMode::ProtectedAclOnly
+            } else {
+                ProtectionMode::WritableMaintenance
+            }
+        }
+        PartitionStyle::Mbr => {
+            if (drive.disk_read_only_flag && drive.volume_is_read_only) || drive.volume_is_read_only
+            {
+                ProtectionMode::ProtectedMbrLocal
+            } else if drive.disk_read_only_flag && !drive.volume_is_read_only {
+                ProtectionMode::PendingRemount
+            } else if drive.ntfs_acl_locked {
+                ProtectionMode::ProtectedAclOnly
+            } else {
+                ProtectionMode::WritableMaintenance
+            }
+        }
+        _ => {
+            if drive.volume_is_read_only {
+                ProtectionMode::ProtectedMbrLocal
+            } else if drive.ntfs_acl_locked {
+                ProtectionMode::ProtectedAclOnly
+            } else {
+                ProtectionMode::WritableMaintenance
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::types::BootMediaKind;
+
+    fn sample_usb_gpt() -> DriveInfo {
+        DriveInfo {
+            letter: 'E',
+            root_path: "E:\\".to_string(),
+            volume_path: "\\\\.\\E:".to_string(),
+            label: "FORMAT_USB".to_string(),
+            filesystem: "NTFS".to_string(),
+            serial_number: 0x1234ABCD,
+            disk_number: Some(2),
+            partition_number: Some(1),
+            total_bytes: 32_000_000_000,
+            free_bytes: 12_000_000_000,
+            bus_kind: BusKind::Usb,
+            is_removable: true,
+            is_system_drive: false,
+            same_disk_as_system: false,
+            is_efi_or_reserved: false,
+            partition_style: PartitionStyle::Gpt,
+            gpt_attributes: 0,
+            gpt_read_only_flag: false,
+            disk_read_only_flag: false,
+            volume_is_read_only: false,
+            boot_media: BootMediaKind::WindowsSetupUsb,
+            running_from_this_drive: false,
+            has_manifest: false,
+            has_autorun_vaccine: false,
+            ntfs_acl_locked: false,
+        }
+    }
+
+    #[test]
+    fn gpt_readonly_bit_preserves_other_bits() {
+        let original = 0x8000_0000_0000_0005u64;
+        let enabled = toggle_gpt_readonly_bit(original, true);
+        assert_eq!(enabled, 0x9000_0000_0000_0005u64);
+        let disabled = toggle_gpt_readonly_bit(enabled, false);
+        assert_eq!(disabled, original);
+    }
+
+    #[test]
+    fn system_and_efi_drives_are_blocked() {
+        let mut sys = sample_usb_gpt();
+        sys.is_system_drive = true;
+        assert!(!can_display_drive(&sys));
+        assert!(validate_toggle_allowed(&sys).is_err());
+
+        let mut same_disk = sample_usb_gpt();
+        same_disk.same_disk_as_system = true;
+        assert!(!can_display_drive(&same_disk));
+        assert!(validate_toggle_allowed(&same_disk).is_err());
+
+        let mut efi = sample_usb_gpt();
+        efi.is_efi_or_reserved = true;
+        assert!(validate_toggle_allowed(&efi).is_err());
+
+        let mut sata_fixed = sample_usb_gpt();
+        sata_fixed.bus_kind = BusKind::Sata;
+        sata_fixed.is_removable = false;
+        assert!(!can_display_drive(&sata_fixed));
+        assert!(validate_toggle_allowed(&sata_fixed).is_err());
+    }
+
+    #[test]
+    fn protection_mode_classification_matches_flags() {
+        let mut d = sample_usb_gpt();
+        assert_eq!(classify_protection_mode(&d), ProtectionMode::WritableMaintenance);
+
+        d.gpt_read_only_flag = true;
+        d.volume_is_read_only = false;
+        assert_eq!(classify_protection_mode(&d), ProtectionMode::PendingRemount);
+
+        d.volume_is_read_only = true;
+        assert_eq!(classify_protection_mode(&d), ProtectionMode::ProtectedGptPortable);
+    }
+}

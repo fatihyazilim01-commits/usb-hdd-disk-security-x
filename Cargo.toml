@@ -1,0 +1,52 @@
+[package]
+name = "usb_hdd_disk_security_x"
+version = "1.0.0"
+edition = "2021"
+authors = ["USB HDD DISK SECURITY X"]
+description = "Portable Windows 7-11 USB & External HDD Write-Protection, Integrity & Shortcut-Virus Guard"
+license = "MIT"
+
+[[bin]]
+name = "UsbHddDiskSecurityX"
+path = "src/main.rs"
+test = false
+
+[lib]
+name = "usb_hdd_disk_security_x"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = "=1.5.1"
+sha2 = "=0.10.8"
+serde = { version = "=1.0.203", features = ["derive"] }
+serde_json = "=1.0.120"
+
+[dependencies.windows-sys]
+version = "=0.52.0"
+features = [
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Networking_WinHttp",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
