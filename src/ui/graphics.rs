@@ -789,6 +789,121 @@ impl GpCanvas {
         }
     }
 
+    pub fn draw_nav_developer(&self, cx: f32, cy: f32, sz: f32, argb: u32) {
+        let lw = 1.6;
+        // Left bracket <
+        self.draw_line_round(cx - sz * 0.16, cy - sz * 0.24, cx - sz * 0.42, cy, argb, lw);
+        self.draw_line_round(cx - sz * 0.42, cy, cx - sz * 0.16, cy + sz * 0.24, argb, lw);
+        // Center slash /
+        self.draw_line_round(cx + sz * 0.08, cy - sz * 0.28, cx - sz * 0.08, cy + sz * 0.28, argb, lw);
+        // Right bracket >
+        self.draw_line_round(cx + sz * 0.16, cy - sz * 0.24, cx + sz * 0.42, cy, argb, lw);
+        self.draw_line_round(cx + sz * 0.42, cy, cx + sz * 0.16, cy + sz * 0.24, argb, lw);
+    }
+
+    pub fn draw_dev_crown_badge(&self, cx: f32, cy: f32, r: f32, pulse_01: f32) {
+        let p = pulse_01.clamp(0.0, 1.0);
+        let pal = theme::p();
+        let halo_a1 = (18.0 + 28.0 * p) as u8;
+        let halo_a2 = (32.0 + 40.0 * p) as u8;
+        self.fill_ellipse(
+            cx - r * 1.24,
+            cy - r * 1.24,
+            r * 2.48,
+            r * 2.48,
+            with_alpha(pal.accent_cyan, halo_a1),
+        );
+        self.fill_ellipse(
+            cx - r * 1.10,
+            cy - r * 1.10,
+            r * 2.20,
+            r * 2.20,
+            with_alpha(pal.accent_cyan, halo_a2),
+        );
+        self.fill_ellipse_gradient(
+            cx - r,
+            cy - r,
+            r * 2.0,
+            r * 2.0,
+            pal.orb_top,
+            pal.orb_bot,
+        );
+        self.draw_ellipse(
+            cx - r,
+            cy - r,
+            r * 2.0,
+            r * 2.0,
+            lerp_argb(pal.border_card, pal.accent_cyan, 0.45 + 0.55 * p),
+            1.6,
+        );
+
+        // Decorative crown inside badge
+        let cw = r * 0.92;
+        let ch = r * 0.64;
+        let base_y = cy + ch * 0.42;
+        let top_y = cy - ch * 0.50;
+        let mid_y = cy - ch * 0.10;
+        let gold = lerp_argb(pal.warn_amber, 0xFFFF_E082, 0.30 + 0.50 * p);
+
+        self.draw_line_round(cx - cw * 0.46, base_y, cx + cw * 0.46, base_y, gold, 1.9);
+        self.draw_line_round(cx - cw * 0.46, base_y, cx - cw * 0.52, top_y + ch * 0.16, gold, 1.9);
+        self.draw_line_round(cx - cw * 0.52, top_y + ch * 0.16, cx - cw * 0.22, mid_y, gold, 1.9);
+        self.draw_line_round(cx - cw * 0.22, mid_y, cx, top_y, gold, 2.0);
+        self.draw_line_round(cx, top_y, cx + cw * 0.22, mid_y, gold, 2.0);
+        self.draw_line_round(cx + cw * 0.22, mid_y, cx + cw * 0.52, top_y + ch * 0.16, gold, 1.9);
+        self.draw_line_round(cx + cw * 0.52, top_y + ch * 0.16, cx + cw * 0.46, base_y, gold, 1.9);
+
+        let gem_d = (r * 0.16).max(3.2);
+        self.fill_ellipse(cx - gem_d * 0.5, top_y - gem_d * 0.65, gem_d, gem_d, pal.accent_cyan);
+        self.fill_ellipse(cx - cw * 0.52 - gem_d * 0.45, top_y + ch * 0.16 - gem_d * 0.55, gem_d * 0.9, gem_d * 0.9, gold);
+        self.fill_ellipse(cx + cw * 0.52 - gem_d * 0.45, top_y + ch * 0.16 - gem_d * 0.55, gem_d * 0.9, gem_d * 0.9, gold);
+    }
+
+    pub fn draw_speaker_icon(&self, cx: f32, cy: f32, sz: f32, muted: bool, argb: u32) {
+        let bx = cx - sz * 0.36;
+        let bw = sz * 0.22;
+        let bh = sz * 0.34;
+        self.fill_rect(bx, cy - bh * 0.5, bw, bh, argb);
+        unsafe {
+            let mut path: *mut GpPath = null_mut();
+            if GdipCreatePath(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
+                GdipAddPathLine(path, bx + bw, cy - bh * 0.5, cx + sz * 0.10, cy - sz * 0.38);
+                GdipAddPathLine(path, cx + sz * 0.10, cy - sz * 0.38, cx + sz * 0.10, cy + sz * 0.38);
+                GdipAddPathLine(path, cx + sz * 0.10, cy + sz * 0.38, bx + bw, cy + bh * 0.5);
+                GdipClosePathFigure(path);
+                let mut brush: *mut GpSolidFill = null_mut();
+                if GdipCreateSolidFill(argb, &mut brush) == 0 && !brush.is_null() {
+                    GdipFillPath(self.graphics, brush as *mut GpBrush, path);
+                    GdipDeleteBrush(brush as *mut GpBrush);
+                }
+                GdipDeletePath(path);
+            }
+        }
+        if muted {
+            self.draw_line_round(
+                cx + sz * 0.16,
+                cy - sz * 0.22,
+                cx + sz * 0.44,
+                cy + sz * 0.22,
+                argb,
+                1.5,
+            );
+            self.draw_line_round(
+                cx + sz * 0.44,
+                cy - sz * 0.22,
+                cx + sz * 0.16,
+                cy + sz * 0.22,
+                argb,
+                1.5,
+            );
+        } else {
+            let r1 = sz * 0.22;
+            self.draw_arc_round(cx - r1 * 0.25, cy - r1, r1 * 2.0, r1 * 2.0, -52.0, 104.0, argb, 1.35);
+            let r2 = sz * 0.38;
+            self.draw_arc_round(cx - r2 * 0.30, cy - r2, r2 * 2.0, r2 * 2.0, -50.0, 100.0, argb, 1.35);
+        }
+    }
+
     pub fn draw_tooltip_pill(&self, cx: f32, bottom_y: f32, label: &str, alpha_01: f32, dpi: u32) {
         let a = alpha_01.clamp(0.0, 1.0);
         if a <= 0.02 || label.is_empty() {

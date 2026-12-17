@@ -23,6 +23,8 @@ use crate::core::vaccine::{
 };
 use crate::ui::dialogs::{ask_yes_no, prompt_single_input, prompt_two_inputs, show_info, show_warn};
 use crate::ui::graphics::{GdiplusGuard, GpCanvas, OrbVisualState};
+use crate::ui::qr::{easter_egg_qr, EASTER_EGG_URL, GITHUB_PROFILE_URL};
+use crate::ui::sound;
 use crate::ui::theme::{self, scale, scalef, ThemeId};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -69,6 +71,7 @@ enum NavTab {
     Tools,
     Logs,
     Settings,
+    Developer,
 }
 
 impl NavTab {
@@ -79,6 +82,7 @@ impl NavTab {
             NavTab::Tools => 2,
             NavTab::Logs => 3,
             NavTab::Settings => 4,
+            NavTab::Developer => 5,
         }
     }
 
@@ -89,6 +93,7 @@ impl NavTab {
             NavTab::Tools => "Araçlar",
             NavTab::Logs => "Kayıtlar",
             NavTab::Settings => "Ayarlar",
+            NavTab::Developer => "Geliştirici",
         }
     }
 }
@@ -109,6 +114,9 @@ enum ActionId {
     ManageQuarantine,
     ApplyVaccine,
     SelectTheme(ThemeId),
+    ToggleSound,
+    OpenGithubProfile,
+    OpenEasterEgg,
     RetryMandatoryUpdate,
     ExitApp,
     SelectDrive(usize),
@@ -511,8 +519,49 @@ fn verify_pin_if_configured(state: &AppState) -> bool {
     }
 }
 
+fn open_url_in_browser(url: &str) {
+    unsafe {
+        let dll = to_wide_null("shell32.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod == 0 {
+            return;
+        }
+        if let Some(proc) = GetProcAddress(hmod, b"ShellExecuteW\0".as_ptr()) {
+            type ShellExecFn = unsafe extern "system" fn(
+                HWND,
+                *const u16,
+                *const u16,
+                *const u16,
+                *const u16,
+                i32,
+            ) -> isize;
+            let f: ShellExecFn = std::mem::transmute(proc);
+            let op = to_wide_null("open");
+            let target = to_wide_null(url);
+            let _ = f(0, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOW);
+        }
+    }
+}
+
 fn handle_action(state: &mut AppState, action: ActionId) {
     match action {
+        ActionId::ToggleSound => {
+            state.settings.enable_ui_sounds = !state.settings.enable_ui_sounds;
+            let _ = save_settings(&state.settings);
+            if state.settings.enable_ui_sounds {
+                sound::play_click();
+            }
+            state.push_log(
+                LogTone::Info,
+                if state.settings.enable_ui_sounds {
+                    "Arayüz tıklama ve geçiş sesleri açıldı."
+                } else {
+                    "Arayüz sesleri sessize alındı."
+                },
+            );
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+            return;
+        }
         ActionId::WindowMinimize => {
             unsafe { ShowWindow(state.hwnd, SW_MINIMIZE) };
             return;
@@ -553,6 +602,9 @@ fn handle_action(state: &mut AppState, action: ActionId) {
     match action {
         ActionId::SwitchTab(tab) => {
             if state.active_tab != tab {
+                if state.settings.enable_ui_sounds {
+                    sound::play_tab_switch();
+                }
                 state.active_tab = tab;
                 state.tab_anim = 0.0;
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
@@ -1117,11 +1169,22 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                 post_worker_event(hwnd, WorkerEvent::VaccineFinished(res));
             });
         }
+        ActionId::OpenGithubProfile => {
+            open_url_in_browser(GITHUB_PROFILE_URL);
+            state.push_log(LogTone::Info, "Fatih Akçakaya GitHub profili tarayıcıda açıldı.");
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
+        ActionId::OpenEasterEgg => {
+            open_url_in_browser(EASTER_EGG_URL);
+            state.push_log(LogTone::Info, "Sürpriz geliştirici mesajı tarayıcıda açıldı :D");
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
         ActionId::RetryMandatoryUpdate
         | ActionId::ExitApp
         | ActionId::WindowMinimize
         | ActionId::WindowMaximize
-        | ActionId::WindowClose => {}
+        | ActionId::WindowClose
+        | ActionId::ToggleSound => {}
     }
 }
 
@@ -1483,6 +1546,41 @@ fn render_header_and_banner(
 
     let win_btn_w = scale(42, dpi);
     let win_btn_h = caption_h;
+    let snd_btn_w = scale(32, dpi);
+    let snd_btn_x = w - win_btn_w * 3 - snd_btn_w;
+    let snd_hovered = state.hovered_action == Some(ActionId::ToggleSound);
+    if snd_hovered {
+        canvas.fill_rect(
+            snd_btn_x as f32,
+            0.0,
+            snd_btn_w as f32,
+            win_btn_h as f32,
+            theme::p().bg_card_hover,
+        );
+    }
+    let snd_col = if snd_hovered {
+        theme::p().accent_cyan
+    } else if state.settings.enable_ui_sounds {
+        theme::p().text_secondary
+    } else {
+        theme::p().text_muted
+    };
+    canvas.draw_speaker_icon(
+        snd_btn_x as f32 + snd_btn_w as f32 * 0.5,
+        win_btn_h as f32 * 0.5,
+        scalef(14.0, dpi),
+        !state.settings.enable_ui_sounds,
+        snd_col,
+    );
+    state.hitboxes.push(HitBox {
+        x: snd_btn_x,
+        y: 0,
+        w: snd_btn_w,
+        h: win_btn_h,
+        action: ActionId::ToggleSound,
+        enabled: true,
+    });
+
     let controls: [(ActionId, i32); 3] = [
         (ActionId::WindowMinimize, w - win_btn_w * 3),
         (ActionId::WindowMaximize, w - win_btn_w * 2),
@@ -3189,6 +3287,387 @@ fn render_tab_settings(
     );
 }
 
+fn render_tab_developer(
+    state: &mut AppState,
+    canvas: &GpCanvas,
+    w: i32,
+    top: i32,
+    _bottom: i32,
+    pad: i32,
+    y_slide: i32,
+) {
+    let dpi = state.dpi;
+    let pal = theme::p();
+    let hdr_y = top + y_slide + scale(10, dpi);
+    canvas.draw_text_display(
+        "GELİŞTİRİCİ & HAKKINDA",
+        pad as f32,
+        hdr_y as f32,
+        (w - pad * 2) as f32,
+        scale(22, dpi) as f32,
+        scalef(12.0, dpi),
+        true,
+        pal.text_secondary,
+        false,
+        true,
+    );
+
+    let card_w = w - pad * 2;
+    let hero_y = hdr_y + scale(28, dpi);
+    let hero_h = scale(186, dpi);
+
+    // Card 1: Decorated Developer Showcase ("Fatih Akçakaya")
+    canvas.fill_round_rect(
+        pad as f32,
+        hero_y as f32,
+        card_w as f32,
+        hero_h as f32,
+        scalef(12.0, dpi),
+        pal.bg_card,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        hero_y as f32,
+        card_w as f32,
+        hero_h as f32,
+        scalef(12.0, dpi),
+        theme::with_alpha(pal.accent_cyan, 110),
+        1.25,
+    );
+    // Glowing top accent ribbon
+    canvas.fill_round_rect_gradient(
+        (pad + scale(18, dpi)) as f32,
+        hero_y as f32,
+        (card_w - scale(36, dpi)) as f32,
+        scalef(3.5, dpi),
+        2.0,
+        pal.grad_cyan_top,
+        pal.grad_cyan_bot,
+    );
+
+    // Left: Pulsing Crown Emblem + Orbiting Arc
+    let pulse = 0.5 + 0.5 * (state.anim_time * 2.5).sin();
+    let badge_r = scalef(26.0, dpi);
+    let badge_cx = (pad + scale(46, dpi)) as f32;
+    let badge_cy = (hero_y + scale(52, dpi)) as f32;
+    canvas.draw_dev_crown_badge(badge_cx, badge_cy, badge_r, pulse);
+    canvas.draw_arc_round(
+        badge_cx - badge_r * 1.18,
+        badge_cy - badge_r * 1.18,
+        badge_r * 2.36,
+        badge_r * 2.36,
+        (state.anim_time * 48.0) % 360.0,
+        72.0,
+        theme::with_alpha(pal.warn_amber, 175),
+        1.6,
+    );
+
+    // Right of badge: Role pill + Bold Developer Name + Underline Glow + Subtitle
+    let tx = pad + scale(88, dpi);
+    let text_w = pad + card_w - scale(14, dpi) - tx;
+    let role_w = scale(172, dpi);
+    let role_h = scale(19, dpi);
+    canvas.fill_round_rect(
+        tx as f32,
+        (hero_y + scale(16, dpi)) as f32,
+        role_w as f32,
+        role_h as f32,
+        scalef(9.5, dpi),
+        pal.accent_cyan_soft,
+    );
+    canvas.draw_text_display(
+        "KURUCU & BAŞ GELİŞTİRİCİ",
+        tx as f32,
+        (hero_y + scale(16, dpi)) as f32,
+        role_w as f32,
+        role_h as f32,
+        scalef(9.5, dpi),
+        true,
+        pal.accent_cyan,
+        true,
+        true,
+    );
+
+    canvas.draw_text_display(
+        "Fatih Akçakaya",
+        tx as f32,
+        (hero_y + scale(39, dpi)) as f32,
+        text_w as f32,
+        scale(28, dpi) as f32,
+        scalef(20.0, dpi),
+        true,
+        pal.text_primary,
+        false,
+        true,
+    );
+    canvas.fill_round_rect_gradient(
+        tx as f32,
+        (hero_y + scale(68, dpi)) as f32,
+        scale(132, dpi) as f32,
+        scalef(2.4, dpi),
+        1.2,
+        pal.grad_cyan_top,
+        pal.grad_amber_top,
+    );
+    canvas.draw_text_ellipsis(
+        "Sistem Güvenliği • Windows Çekirdek & Disk Mimarisi",
+        tx as f32,
+        (hero_y + scale(75, dpi)) as f32,
+        text_w as f32,
+        scale(18, dpi) as f32,
+        scalef(11.0, dpi),
+        false,
+        pal.text_secondary,
+        false,
+        true,
+    );
+
+    // 3 Decorated Tech Stack Chips
+    let chip_y = hero_y + scale(104, dpi);
+    let chip_h = scale(24, dpi);
+    let chip_gap = scale(8, dpi);
+    let chip_w = (card_w - scale(28, dpi) - chip_gap * 2) / 3;
+    let ver_chip = format!("Sürüm v{APP_VERSION}");
+    let chips = ["Rust & Win32 API", "GPT / NTFS Guard", ver_chip.as_str()];
+    for (ci, chip_txt) in chips.iter().enumerate() {
+        let cx = pad + scale(14, dpi) + (ci as i32) * (chip_w + chip_gap);
+        canvas.fill_round_rect(
+            cx as f32,
+            chip_y as f32,
+            chip_w as f32,
+            chip_h as f32,
+            scalef(6.0, dpi),
+            pal.bg_card_hover,
+        );
+        canvas.draw_round_rect(
+            cx as f32,
+            chip_y as f32,
+            chip_w as f32,
+            chip_h as f32,
+            scalef(6.0, dpi),
+            pal.border_card,
+            1.0,
+        );
+        canvas.draw_text_mono(
+            chip_txt,
+            (cx + 4) as f32,
+            chip_y as f32,
+            (chip_w - 8) as f32,
+            chip_h as f32,
+            scalef(10.0, dpi),
+            true,
+            pal.text_primary,
+            true,
+            true,
+        );
+    }
+
+    // Hero footer separator + GitHub button
+    let foot_y = hero_y + scale(138, dpi);
+    canvas.fill_rect(
+        (pad + scale(14, dpi)) as f32,
+        foot_y as f32,
+        (card_w - scale(28, dpi)) as f32,
+        1.0,
+        pal.border_subtle,
+    );
+    let gh_w = scale(116, dpi);
+    let gh_h = scale(29, dpi);
+    let gh_x = pad + card_w - scale(14, dpi) - gh_w;
+    let gh_y = foot_y + scale(10, dpi);
+    canvas.draw_text_ellipsis(
+        "Sıfır telemetri • %100 yerli mühendislik",
+        (pad + scale(14, dpi)) as f32,
+        (gh_y + scale(5, dpi)) as f32,
+        (gh_x - pad - scale(22, dpi)) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        pal.text_muted,
+        false,
+        true,
+    );
+    draw_pill_btn(
+        canvas,
+        &mut state.hitboxes,
+        state.hovered_action,
+        gh_x,
+        gh_y,
+        gh_w,
+        gh_h,
+        "GitHub Profili",
+        ActionId::OpenGithubProfile,
+        pal.btn_sec_bg,
+        pal.btn_sec_hover,
+        pal.accent_cyan,
+        pal.border_card,
+        true,
+        scalef(10.5, dpi),
+        scalef(7.0, dpi),
+    );
+
+    // Card 2: Surprise Scannable QR Code Card
+    let qr_card_y = hero_y + hero_h + scale(12, dpi);
+    let qr_card_h = scale(162, dpi);
+    let qr_hovered = state.hovered_action == Some(ActionId::OpenEasterEgg);
+    canvas.fill_round_rect(
+        pad as f32,
+        qr_card_y as f32,
+        card_w as f32,
+        qr_card_h as f32,
+        scalef(12.0, dpi),
+        pal.bg_card,
+    );
+    canvas.draw_round_rect(
+        pad as f32,
+        qr_card_y as f32,
+        card_w as f32,
+        qr_card_h as f32,
+        scalef(12.0, dpi),
+        if qr_hovered {
+            pal.border_active
+        } else {
+            pal.border_subtle
+        },
+        if qr_hovered { 1.3 } else { 1.0 },
+    );
+
+    let qr_box = scale(136, dpi);
+    let qr_x = pad + scale(13, dpi);
+    let qr_y = qr_card_y + (qr_card_h - qr_box) / 2;
+    canvas.fill_round_rect(
+        qr_x as f32,
+        qr_y as f32,
+        qr_box as f32,
+        qr_box as f32,
+        scalef(10.0, dpi),
+        0xFFFF_FFFF,
+    );
+    if qr_hovered {
+        canvas.draw_round_rect(
+            qr_x as f32,
+            qr_y as f32,
+            qr_box as f32,
+            qr_box as f32,
+            scalef(10.0, dpi),
+            pal.border_active,
+            2.0,
+        );
+    }
+
+    let qr = easter_egg_qr();
+    let inner = qr_box - scale(18, dpi);
+    let mod_px = (inner / (qr.width.max(1) as i32)).max(2);
+    let qr_draw_sz = mod_px * (qr.width as i32);
+    let q_ox = qr_x + (qr_box - qr_draw_sz) / 2;
+    let q_oy = qr_y + (qr_box - qr_draw_sz) / 2;
+    for my in 0..qr.width {
+        for mx in 0..qr.width {
+            if qr.is_dark(mx, my) {
+                canvas.fill_rect(
+                    (q_ox + (mx as i32) * mod_px) as f32,
+                    (q_oy + (my as i32) * mod_px) as f32,
+                    mod_px as f32,
+                    mod_px as f32,
+                    0xFF0A_0E17,
+                );
+            }
+        }
+    }
+    state.hitboxes.push(HitBox {
+        x: qr_x,
+        y: qr_y,
+        w: qr_box,
+        h: qr_box,
+        action: ActionId::OpenEasterEgg,
+        enabled: true,
+    });
+
+    // Right side description & launch button
+    let info_x = qr_x + qr_box + scale(16, dpi);
+    let info_w = pad + card_w - scale(14, dpi) - info_x;
+    let tag_w = scale(122, dpi);
+    let tag_h = scale(20, dpi);
+    canvas.fill_round_rect(
+        info_x as f32,
+        (qr_card_y + scale(18, dpi)) as f32,
+        tag_w as f32,
+        tag_h as f32,
+        scalef(10.0, dpi),
+        pal.status_wait_bg,
+    );
+    canvas.draw_text_display(
+        "SÜRPRİZ KAREKOD",
+        info_x as f32,
+        (qr_card_y + scale(18, dpi)) as f32,
+        tag_w as f32,
+        tag_h as f32,
+        scalef(9.5, dpi),
+        true,
+        pal.warn_amber,
+        true,
+        true,
+    );
+
+    canvas.draw_text_display(
+        "Geliştiriciden Özel Mesaj :D",
+        info_x as f32,
+        (qr_card_y + scale(44, dpi)) as f32,
+        info_w as f32,
+        scale(22, dpi) as f32,
+        scalef(13.5, dpi),
+        true,
+        pal.text_primary,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        "Telefon kamerasıyla okut veya karekoda tıkla!",
+        info_x as f32,
+        (qr_card_y + scale(70, dpi)) as f32,
+        info_w as f32,
+        scale(18, dpi) as f32,
+        scalef(11.0, dpi),
+        false,
+        pal.text_secondary,
+        false,
+        true,
+    );
+    canvas.draw_text_ellipsis(
+        "Açılan sürprizden geliştirici sorumlu değildir :)",
+        info_x as f32,
+        (qr_card_y + scale(89, dpi)) as f32,
+        info_w as f32,
+        scale(18, dpi) as f32,
+        scalef(10.5, dpi),
+        false,
+        pal.text_muted,
+        false,
+        true,
+    );
+
+    let open_w = scale(136, dpi);
+    let open_h = scale(31, dpi);
+    draw_pill_btn(
+        canvas,
+        &mut state.hitboxes,
+        state.hovered_action,
+        info_x,
+        qr_card_y + scale(116, dpi),
+        open_w,
+        open_h,
+        "Tarayıcıda Aç",
+        ActionId::OpenEasterEgg,
+        pal.btn_sec_bg,
+        pal.btn_sec_hover,
+        pal.accent_cyan,
+        pal.border_active,
+        true,
+        scalef(11.0, dpi),
+        scalef(8.0, dpi),
+    );
+}
+
 fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
     let dpi = state.dpi;
     let footer_h = scale(24, dpi);
@@ -3204,9 +3683,10 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
         NavTab::Tools,
         NavTab::Logs,
         NavTab::Settings,
+        NavTab::Developer,
     ];
-    let slot_w = w / 5;
-    let box_w = scale(52, dpi);
+    let slot_w = w / 6;
+    let box_w = scale(48, dpi);
     let box_h = scale(36, dpi);
     let icon_sz = scalef(18.0, dpi);
     let enabled = state.mandatory_update.is_none();
@@ -3265,6 +3745,7 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
             NavTab::Tools => canvas.draw_nav_tools(cx as f32, cy as f32, icon_sz, icon_col),
             NavTab::Logs => canvas.draw_nav_logs(cx as f32, cy as f32, icon_sz, icon_col),
             NavTab::Settings => canvas.draw_nav_settings(cx as f32, cy as f32, icon_sz, icon_col),
+            NavTab::Developer => canvas.draw_nav_developer(cx as f32, cy as f32, icon_sz, icon_col),
         }
 
         state.hitboxes.push(HitBox {
@@ -3294,7 +3775,7 @@ fn render_bottom_nav(state: &mut AppState, canvas: &GpCanvas, w: i32, h: i32) {
         theme::p().border_subtle,
     );
     canvas.draw_text_mono(
-        &format!("USB HDD DISK SECURITY X  •  v{APP_VERSION}"),
+        &format!("USB HDD DISK SECURITY X  •  v{APP_VERSION}  •  Fatih Akçakaya"),
         0.0,
         (h - footer_h) as f32,
         w as f32,
@@ -3524,6 +4005,7 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
         NavTab::Tools => render_tab_tools(state, &canvas, w, body_top, body_bottom, pad, y_slide),
         NavTab::Logs => render_tab_logs(state, &canvas, w, body_top, body_bottom, pad, y_slide),
         NavTab::Settings => render_tab_settings(state, &canvas, w, body_top, body_bottom, pad, y_slide),
+        NavTab::Developer => render_tab_developer(state, &canvas, w, body_top, body_bottom, pad, y_slide),
     }
 
     render_bottom_nav(state, &canvas, w, h);
@@ -3654,7 +4136,8 @@ unsafe extern "system" fn main_wnd_proc(
                 return 0;
             }
             state.anim_time = (state.anim_time + 0.016) % 1000.0;
-            let mut needs_redraw = state.active_tab == NavTab::Protect || state.busy;
+            let mut needs_redraw = matches!(state.active_tab, NavTab::Protect | NavTab::Developer)
+                || state.busy;
 
             if state.busy {
                 state.busy_spin_deg = (state.busy_spin_deg + 6.5) % 360.0;
@@ -3814,6 +4297,14 @@ unsafe extern "system" fn main_wnd_proc(
                 .find(|hb| hb.enabled && hb.contains(px, py))
                 .map(|hb| hb.action);
             if let Some(action) = clicked {
+                if state.settings.enable_ui_sounds
+                    && !matches!(
+                        action,
+                        ActionId::SwitchTab(_) | ActionId::ToggleSound | ActionId::WindowClose
+                    )
+                {
+                    sound::play_click();
+                }
                 handle_action(state, action);
             }
             0

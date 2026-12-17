@@ -11,6 +11,10 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_GITHUB_OWNER: &str = "fatihyazilim01-commits";
 pub const DEFAULT_GITHUB_REPO: &str = "usb-hdd-disk-security-x";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -20,6 +24,8 @@ pub struct AppSettings {
     pub pin_hash_hex: Option<String>,
     pub enable_ntfs_acl_on_protect: bool,
     pub enable_manifest_on_protect: bool,
+    #[serde(default = "default_true")]
+    pub enable_ui_sounds: bool,
     pub theme: crate::ui::theme::ThemeId,
 }
 
@@ -32,6 +38,7 @@ impl Default for AppSettings {
             pin_hash_hex: None,
             enable_ntfs_acl_on_protect: true,
             enable_manifest_on_protect: false,
+            enable_ui_sounds: true,
             theme: crate::ui::theme::ThemeId::MidnightCyan,
         }
     }
