@@ -2,7 +2,10 @@ use crate::config::{load_settings, save_settings, AppSettings, APP_NAME, APP_VER
 use crate::core::disk::{
     enumerate_drives_with_scope, set_drive_protection, set_whole_disk_protection,
 };
-use crate::core::integrity::{create_and_save_manifest, verify_manifest};
+use crate::core::integrity::{
+    create_and_save_manifest_with_progress, verify_manifest_with_progress, IntegrityError,
+    IntegrityPhase, IntegrityProgress,
+};
 use crate::core::pin::{
     drive_pin_exists, exe_pin_path, remove_drive_pin, resolve_effective_pin_from_paths,
     write_drive_pin, EffectivePin, PinRecord, PinSource,
@@ -31,6 +34,8 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -110,6 +115,7 @@ enum ActionId {
     ToggleNtfsAcl,
     SnapshotManifest,
     VerifyManifest,
+    CancelIntegrity,
     ScanThreats,
     CleanThreats,
     ManageQuarantine,
@@ -169,8 +175,9 @@ struct MandatoryUpdateState {
 enum WorkerEvent {
     DrivesRefreshed(DriveScanResult),
     ProtectionFinished(Result<String, String>),
-    SnapshotFinished(Result<String, String>),
-    VerifyFinished(Result<String, String>),
+    IntegrityProgress(IntegrityProgress),
+    SnapshotFinished(Result<String, IntegrityError>),
+    VerifyFinished(Result<String, IntegrityError>),
     ScanFinished {
         letter: char,
         result: Result<ThreatScanReport, String>,
@@ -199,6 +206,11 @@ struct AppState {
     scroll_offset: usize,
     busy: bool,
     busy_label: String,
+    integrity_progress: Option<IntegrityProgress>,
+    integrity_cancel: Option<Arc<AtomicBool>>,
+    integrity_cancelling: bool,
+    integrity_drive_letter: Option<char>,
+    integrity_is_verify: bool,
     last_scan: Option<(char, ThreatScanReport)>,
     logs: VecDeque<LogEntry>,
     hitboxes: Vec<HitBox>,
@@ -588,6 +600,9 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             return;
         }
         ActionId::WindowClose => {
+            if let Some(flag) = &state.integrity_cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
             unsafe { PostMessageW(state.hwnd, WM_CLOSE, 0, 0) };
             return;
         }
@@ -929,18 +944,46 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let Some(drive) = state.selected_drive().cloned() else {
                 return;
             };
+            let cancel = Arc::new(AtomicBool::new(false));
             state.busy = true;
-            state.busy_label = format!("{}:\\ BLAKE3 imzası hesaplanıyor...", drive.letter);
+            state.integrity_cancel = Some(Arc::clone(&cancel));
+            state.integrity_cancelling = false;
+            state.integrity_drive_letter = Some(drive.letter);
+            state.integrity_is_verify = false;
+            state.integrity_progress = Some(IntegrityProgress {
+                phase: IntegrityPhase::Indexing,
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                skipped_count: 0,
+                current_rel_path: String::new(),
+            });
+            state.busy_label = format!("{}:\\ dosyalar listeleniyor...", drive.letter);
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
-                let res = create_and_save_manifest(&drive).map(|m| {
-                    format!(
-                        "{}:\\ — {} dosya ({}) BLAKE3 imzası kaydedildi.",
-                        drive.letter,
-                        m.file_count,
-                        format_bytes(m.total_bytes)
-                    )
+                let res = create_and_save_manifest_with_progress(&drive, &cancel, |p| {
+                    post_worker_event(hwnd, WorkerEvent::IntegrityProgress(p));
+                })
+                .map(|outcome| {
+                    let m = outcome.manifest;
+                    if outcome.skipped_files.is_empty() {
+                        format!(
+                            "{}:\\ — {} dosya ({}) BLAKE3 imzası kaydedildi.",
+                            drive.letter,
+                            m.file_count,
+                            format_bytes(m.total_bytes)
+                        )
+                    } else {
+                        format!(
+                            "{}:\\ — {} dosya ({}) BLAKE3 imzası kaydedildi ({} kilitli dosya atlandı).",
+                            drive.letter,
+                            m.file_count,
+                            format_bytes(m.total_bytes),
+                            outcome.skipped_files.len()
+                        )
+                    }
                 });
                 post_worker_event(hwnd, WorkerEvent::SnapshotFinished(res));
             });
@@ -952,18 +995,42 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let Some(drive) = state.selected_drive().cloned() else {
                 return;
             };
+            let cancel = Arc::new(AtomicBool::new(false));
             state.busy = true;
-            state.busy_label = format!("{}:\\ bütünlük doğrulanıyor...", drive.letter);
+            state.integrity_cancel = Some(Arc::clone(&cancel));
+            state.integrity_cancelling = false;
+            state.integrity_drive_letter = Some(drive.letter);
+            state.integrity_is_verify = true;
+            state.integrity_progress = Some(IntegrityProgress {
+                phase: IntegrityPhase::Indexing,
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+                skipped_count: 0,
+                current_rel_path: String::new(),
+            });
+            state.busy_label = format!("{}:\\ doğrulama için dosyalar listeleniyor...", drive.letter);
             let hwnd = state.hwnd;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             std::thread::spawn(move || {
-                let res = verify_manifest(&drive).map(|rep| {
-                    if rep.is_clean() {
+                let res = verify_manifest_with_progress(&drive, &cancel, |p| {
+                    post_worker_event(hwnd, WorkerEvent::IntegrityProgress(p));
+                })
+                .map(|rep| {
+                    if rep.is_clean() && rep.skipped_files.is_empty() {
                         format!(
                             "TEMİZ ({}:\\): {} dosyanın tamamı doğrulandı; değişiklik yok.",
                             drive.letter, rep.clean_count
                         )
-                    } else {
+                    } else if rep.is_clean() {
+                        format!(
+                            "UYARI ({}:\\): {} temiz, {} okunamayan dosya atlandı!",
+                            drive.letter,
+                            rep.clean_count,
+                            rep.skipped_files.len()
+                        )
+                    } else if rep.skipped_files.is_empty() {
                         format!(
                             "UYARI ({}:\\): {} temiz, {} değişmiş, {} eklenmiş, {} eksik!",
                             drive.letter,
@@ -972,10 +1039,28 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                             rep.added.len(),
                             rep.missing.len()
                         )
+                    } else {
+                        format!(
+                            "UYARI ({}:\\): {} temiz, {} değişmiş, {} eklenmiş, {} eksik, {} atlanan!",
+                            drive.letter,
+                            rep.clean_count,
+                            rep.modified.len(),
+                            rep.added.len(),
+                            rep.missing.len(),
+                            rep.skipped_files.len()
+                        )
                     }
                 });
                 post_worker_event(hwnd, WorkerEvent::VerifyFinished(res));
             });
+        }
+        ActionId::CancelIntegrity => {
+            if let Some(flag) = &state.integrity_cancel {
+                flag.store(true, Ordering::Relaxed);
+                state.integrity_cancelling = true;
+                state.busy_label = "İşlem iptal ediliyor...".to_string();
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
+            }
         }
         ActionId::ScanThreats => {
             if state.busy {
@@ -1309,21 +1394,85 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                 }
             }
         }
+        WorkerEvent::IntegrityProgress(p) => {
+            if !state.busy || state.integrity_cancel.is_none() {
+                return;
+            }
+            let letter = state.integrity_drive_letter.unwrap_or('?');
+            if !state.integrity_cancelling {
+                state.busy_label = match p.phase {
+                    IntegrityPhase::Indexing => format!(
+                        "{}:\\ dosyalar listeleniyor... ({} dosya, {})",
+                        letter,
+                        p.files_total,
+                        format_bytes(p.bytes_total)
+                    ),
+                    IntegrityPhase::Hashing => {
+                        let pct = if p.bytes_total > 0 {
+                            ((p.bytes_done as f64 / p.bytes_total as f64) * 100.0).clamp(0.0, 100.0)
+                                as u32
+                        } else if p.files_total > 0 {
+                            ((p.files_done as f64 / p.files_total as f64) * 100.0).clamp(0.0, 100.0)
+                                as u32
+                        } else {
+                            0
+                        };
+                        let op = if state.integrity_is_verify {
+                            "Doğrulama"
+                        } else {
+                            "BLAKE3"
+                        };
+                        format!(
+                            "{}:\\ {}: {}/{} dosya • {} / {} (%{})",
+                            letter,
+                            op,
+                            p.files_done,
+                            p.files_total,
+                            format_bytes(p.bytes_done),
+                            format_bytes(p.bytes_total),
+                            pct
+                        )
+                    }
+                    IntegrityPhase::Saving => {
+                        format!("{}:\\ BLAKE3 imza dosyası kaydediliyor...", letter)
+                    }
+                };
+            }
+            state.integrity_progress = Some(p);
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+            return;
+        }
         WorkerEvent::SnapshotFinished(res) => {
             state.busy = false;
             state.busy_label.clear();
+            state.integrity_progress = None;
+            state.integrity_cancel = None;
+            state.integrity_cancelling = false;
+            let letter = state.integrity_drive_letter.take().unwrap_or('?');
             match res {
                 Ok(msg) => {
                     state.push_log(LogTone::Success, msg);
                     trigger_refresh(state);
                     return;
                 }
-                Err(e) => state.push_log(LogTone::Error, format!("İmza hatası: {e}")),
+                Err(IntegrityError::Cancelled) => {
+                    state.push_log(
+                        LogTone::Warn,
+                        format!("{letter}:\\ BLAKE3 imza oluşturma işlemi iptal edildi."),
+                    );
+                }
+                Err(IntegrityError::Message(e)) => {
+                    state.push_log(LogTone::Error, format!("İmza hatası: {e}"));
+                }
             }
         }
         WorkerEvent::VerifyFinished(res) => {
             state.busy = false;
             state.busy_label.clear();
+            state.integrity_progress = None;
+            state.integrity_cancel = None;
+            state.integrity_cancelling = false;
+            let letter = state.integrity_drive_letter.take().unwrap_or('?');
             match res {
                 Ok(msg) => {
                     let tone = if msg.starts_with("TEMİZ") {
@@ -1333,7 +1482,15 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                     };
                     state.push_log(tone, msg);
                 }
-                Err(e) => state.push_log(LogTone::Error, format!("Doğrulama hatası: {e}")),
+                Err(IntegrityError::Cancelled) => {
+                    state.push_log(
+                        LogTone::Warn,
+                        format!("{letter}:\\ bütünlük doğrulama işlemi iptal edildi."),
+                    );
+                }
+                Err(IntegrityError::Message(e)) => {
+                    state.push_log(LogTone::Error, format!("Doğrulama hatası: {e}"));
+                }
             }
         }
         WorkerEvent::ScanFinished { letter, result } => {
@@ -2654,7 +2811,7 @@ fn render_tab_tools(
     canvas: &GpCanvas,
     w: i32,
     top: i32,
-    _bottom: i32,
+    bottom: i32,
     pad: i32,
     y_slide: i32,
 ) {
@@ -2728,9 +2885,26 @@ fn render_tab_tools(
     ];
 
     let card_w = w - pad * 2;
-    let card_h = scale(64, dpi);
-    let gap = scale(10, dpi);
-    let start_y = hdr_y + scale(32, dpi);
+    let start_y = hdr_y + scale(30, dpi);
+    let panel_h = scale(76, dpi);
+    let panel_gap = scale(10, dpi);
+    let (card_h, gap) = if state.busy {
+        let g = scale(7, dpi);
+        let avail = bottom - start_y - panel_h - panel_gap - scale(6, dpi) - 4 * g;
+        let ch = (avail / 5).clamp(scale(46, dpi), scale(60, dpi));
+        (ch, g)
+    } else {
+        let g = scale(10, dpi);
+        let avail = bottom - start_y - scale(28, dpi) - 4 * g;
+        let ch = (avail / 5).clamp(scale(52, dpi), scale(64, dpi));
+        (ch, g)
+    };
+    let title_off = if card_h < scale(56, dpi) {
+        ((card_h - scale(36, dpi)).max(scale(6, dpi))) / 2
+    } else {
+        scale(12, dpi)
+    };
+    let desc_off = title_off + scale(21, dpi);
 
     for (i, (title, desc, btn_lbl, action, enabled)) in items.iter().enumerate() {
         let cy = start_y + (i as i32) * (card_h + gap);
@@ -2753,7 +2927,7 @@ fn render_tab_tools(
         );
 
         let btn_w = scale(94, dpi);
-        let btn_h = scale(31, dpi);
+        let btn_h = scale(31, dpi).min(card_h - scale(12, dpi));
         let btn_x = pad + card_w - scale(14, dpi) - btn_w;
         let btn_y = cy + (card_h - btn_h) / 2;
         let show_q_btn = *action == ActionId::CleanThreats && q_count > 0;
@@ -2765,7 +2939,7 @@ fn render_tab_tools(
         canvas.draw_text_display(
             title,
             (pad + scale(14, dpi)) as f32,
-            (cy + scale(12, dpi)) as f32,
+            (cy + title_off) as f32,
             text_w as f32,
             scale(20, dpi) as f32,
             scalef(13.0, dpi),
@@ -2777,7 +2951,7 @@ fn render_tab_tools(
         canvas.draw_text_ellipsis(
             desc,
             (pad + scale(14, dpi)) as f32,
-            (cy + scale(35, dpi)) as f32,
+            (cy + desc_off) as f32,
             text_w as f32,
             scale(18, dpi) as f32,
             scalef(11.0, dpi),
@@ -2830,6 +3004,187 @@ fn render_tab_tools(
             scalef(11.0, dpi),
             scalef(7.0, dpi),
         );
+    }
+
+    let cards_end = start_y + 5 * card_h + 4 * gap;
+    if state.busy {
+        let py = cards_end + panel_gap;
+        let inner_pad = scale(14, dpi);
+        let ix = pad + inner_pad;
+        let iw = card_w - inner_pad * 2;
+
+        canvas.fill_round_rect(
+            pad as f32,
+            py as f32,
+            card_w as f32,
+            panel_h as f32,
+            scalef(10.0, dpi),
+            theme::p().bg_card,
+        );
+        canvas.draw_round_rect(
+            pad as f32,
+            py as f32,
+            card_w as f32,
+            panel_h as f32,
+            scalef(10.0, dpi),
+            theme::with_alpha(theme::p().accent_cyan, 165),
+            1.1,
+        );
+
+        let has_cancel = state.integrity_cancel.is_some();
+        let cancel_w = scale(74, dpi);
+        let cancel_h = scale(24, dpi);
+        let lbl_w = if has_cancel {
+            iw - cancel_w - scale(8, dpi)
+        } else {
+            iw
+        };
+        let lbl_col = if state.integrity_cancelling {
+            theme::p().warn_amber
+        } else {
+            theme::p().accent_cyan
+        };
+        canvas.draw_text_ellipsis(
+            &state.busy_label,
+            ix as f32,
+            (py + scale(10, dpi)) as f32,
+            lbl_w as f32,
+            scale(20, dpi) as f32,
+            scalef(11.5, dpi),
+            true,
+            lbl_col,
+            false,
+            true,
+        );
+
+        if has_cancel {
+            draw_pill_btn(
+                canvas,
+                &mut state.hitboxes,
+                state.hovered_action,
+                ix + iw - cancel_w,
+                py + scale(8, dpi),
+                cancel_w,
+                cancel_h,
+                if state.integrity_cancelling {
+                    "Duruyor"
+                } else {
+                    "İptal"
+                },
+                ActionId::CancelIntegrity,
+                theme::p().btn_sec_bg,
+                theme::p().btn_sec_hover,
+                theme::p().danger_red,
+                theme::p().border_card,
+                !state.integrity_cancelling,
+                scalef(10.5, dpi),
+                scalef(6.0, dpi),
+            );
+        }
+
+        let bar_y = py + scale(37, dpi);
+        let bar_h = scale(8, dpi);
+        canvas.fill_round_rect(
+            ix as f32,
+            bar_y as f32,
+            iw as f32,
+            bar_h as f32,
+            scalef(4.0, dpi),
+            theme::p().border_subtle,
+        );
+
+        let determinate_ratio = state.integrity_progress.as_ref().and_then(|p| match p.phase {
+            IntegrityPhase::Hashing => {
+                if p.bytes_total > 0 {
+                    Some((p.bytes_done as f32 / p.bytes_total as f32).clamp(0.0, 1.0))
+                } else if p.files_total > 0 {
+                    Some((p.files_done as f32 / p.files_total as f32).clamp(0.0, 1.0))
+                } else {
+                    Some(1.0)
+                }
+            }
+            IntegrityPhase::Saving => Some(1.0),
+            IntegrityPhase::Indexing => None,
+        });
+
+        if let Some(ratio) = determinate_ratio {
+            if ratio > 0.0 {
+                let fill_w = (iw as f32 * ratio).max(scale(12, dpi) as f32);
+                canvas.fill_round_rect_gradient(
+                    ix as f32,
+                    bar_y as f32,
+                    fill_w,
+                    bar_h as f32,
+                    scalef(4.0, dpi),
+                    theme::p().grad_cyan_hover_top,
+                    theme::p().grad_cyan_bot,
+                );
+            }
+        } else {
+            let seg_w = (iw as f32 * 0.28).max(scale(36, dpi) as f32);
+            let t = state.busy_spin_deg / 360.0;
+            let travel = (iw as f32 - seg_w).max(0.0);
+            let seg_x = ix as f32 + travel * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+            canvas.fill_round_rect_gradient(
+                seg_x,
+                bar_y as f32,
+                seg_w,
+                bar_h as f32,
+                scalef(4.0, dpi),
+                theme::p().grad_cyan_hover_top,
+                theme::p().grad_cyan_bot,
+            );
+        }
+
+        let sub_txt = if let Some(p) = &state.integrity_progress {
+            if !p.current_rel_path.is_empty() {
+                if p.skipped_count > 0 {
+                    format!("Dosya: {} • {} atlandı", p.current_rel_path, p.skipped_count)
+                } else {
+                    format!("Dosya: {}", p.current_rel_path)
+                }
+            } else if p.phase == IntegrityPhase::Saving {
+                "Özet JSON diske yazılıyor...".to_string()
+            } else {
+                "Disk klasörleri taranıyor, lütfen USB/HDD bağlantısını kesmeyin.".to_string()
+            }
+        } else {
+            "İşlem devam ediyor, lütfen bekleyin...".to_string()
+        };
+        canvas.draw_text_ellipsis(
+            &sub_txt,
+            ix as f32,
+            (py + scale(51, dpi)) as f32,
+            iw as f32,
+            scale(18, dpi) as f32,
+            scalef(10.5, dpi),
+            false,
+            theme::p().text_muted,
+            false,
+            true,
+        );
+    } else if bottom - cards_end >= scale(24, dpi) {
+        if let Some(last) = state.logs.back() {
+            let col = match last.tone {
+                LogTone::Info => theme::p().text_muted,
+                LogTone::Success => theme::p().success_green,
+                LogTone::Warn => theme::p().warn_amber,
+                LogTone::Error => theme::p().danger_red,
+            };
+            let toast_y = bottom - scale(24, dpi);
+            canvas.draw_text_ellipsis(
+                &last.text,
+                pad as f32,
+                toast_y as f32,
+                card_w as f32,
+                scale(20, dpi) as f32,
+                scalef(11.0, dpi),
+                false,
+                col,
+                true,
+                true,
+            );
+        }
     }
 }
 
@@ -4606,6 +4961,9 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_DESTROY => {
+            if let Some(flag) = &state.integrity_cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
             music::stop_and_close();
             KillTimer(hwnd, TIMER_ANIM_ID);
             PostQuitMessage(0);
@@ -4698,6 +5056,11 @@ pub fn run_gui() -> Result<(), String> {
         scroll_offset: 0,
         busy: false,
         busy_label: String::new(),
+        integrity_progress: None,
+        integrity_cancel: None,
+        integrity_cancelling: false,
+        integrity_drive_letter: None,
+        integrity_is_verify: false,
         last_scan: None,
         logs: initial_logs,
         hitboxes: Vec::new(),

@@ -225,6 +225,7 @@ pub struct IntegrityReport {
     pub modified: Vec<String>,
     pub added: Vec<String>,
     pub missing: Vec<String>,
+    pub skipped_files: Vec<String>,
 }
 
 impl IntegrityReport {
