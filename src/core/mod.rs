@@ -1,5 +1,6 @@
 pub mod acl;
 pub mod disk;
+pub mod disk_ops;
 pub mod integrity;
 pub mod pin;
 pub mod safety;

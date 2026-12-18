@@ -2,6 +2,11 @@ use crate::config::{load_settings, save_settings, AppSettings, APP_NAME, APP_VER
 use crate::core::disk::{
     enumerate_drives_with_scope, set_drive_protection, set_whole_disk_protection,
 };
+use crate::core::disk_ops::{
+    evaluate_drive_op_policy, max_volume_label_chars, open_disk_management, open_drive_in_explorer,
+    open_drive_properties, open_windows_format_dialog, rename_drive_volume, safe_eject_drive,
+    validate_volume_label, EjectOutcome, FormatOutcome,
+};
 use crate::core::integrity::{
     create_and_save_manifest_with_progress, verify_manifest_with_progress, IntegrityError,
     IntegrityPhase, IntegrityProgress,
@@ -58,10 +63,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
     SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_CREATE,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+
+const VK_ESCAPE: usize = 0x1B;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APP_WORKER_DONE: u32 = WM_APP + 10;
@@ -130,6 +138,13 @@ enum ActionId {
     RetryMandatoryUpdate,
     ExitApp,
     SelectDrive(usize),
+    DiskCtxOpenExplorer(usize),
+    DiskCtxToggleProtect(usize),
+    DiskCtxRename(usize),
+    DiskCtxFormat(usize),
+    DiskCtxProperties(usize),
+    DiskCtxDiskMgmt,
+    DiskCtxEject(usize),
     WindowMinimize,
     WindowMaximize,
     WindowClose,
@@ -184,12 +199,29 @@ enum WorkerEvent {
     },
     CleanFinished(Result<String, String>),
     VaccineFinished(Result<VaccineStatus, String>),
+    DriveFormatFinished {
+        letter: char,
+        result: Result<FormatOutcome, String>,
+    },
+    DriveEjectFinished {
+        letter: char,
+        result: Result<EjectOutcome, String>,
+    },
     UpdateChecked {
         silent_startup: bool,
         result: Result<UpdateCheckResult, String>,
     },
     UpdateProgress(UpdateProgress),
     UpdateApplied(Result<(), String>),
+}
+
+#[derive(Clone, Copy)]
+struct DiskContextMenu {
+    drive_idx: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
 }
 
 struct AppState {
@@ -212,6 +244,7 @@ struct AppState {
     integrity_drive_letter: Option<char>,
     integrity_is_verify: bool,
     last_scan: Option<(char, ThreatScanReport)>,
+    disk_context_menu: Option<DiskContextMenu>,
     logs: VecDeque<LogEntry>,
     hitboxes: Vec<HitBox>,
     hovered_action: Option<ActionId>,
@@ -626,6 +659,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
 
     match action {
         ActionId::SwitchTab(tab) => {
+            state.disk_context_menu = None;
             if state.active_tab != tab {
                 let prev_tab = state.active_tab;
                 if state.settings.enable_ui_sounds {
@@ -1330,6 +1364,198 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             );
             unsafe { InvalidateRect(state.hwnd, null(), 0) };
         }
+        ActionId::DiskCtxOpenExplorer(idx) => {
+            let Some(drive) = state.drives.get(idx).cloned() else {
+                return;
+            };
+            match open_drive_in_explorer(&drive) {
+                Ok(()) => state.push_log(
+                    LogTone::Info,
+                    format!("{}:\\ Windows Gezgini'nde açıldı.", drive.letter),
+                ),
+                Err(e) => {
+                    state.push_log(LogTone::Error, e.clone());
+                    show_warn(state.hwnd, "Explorer Açılamadı", &e);
+                }
+            }
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
+        ActionId::DiskCtxToggleProtect(idx) => {
+            if idx < state.drives.len() {
+                state.selected_idx = idx;
+                state.user_selected_drive = true;
+                handle_action(state, ActionId::ToggleProtect);
+            }
+        }
+        ActionId::DiskCtxRename(idx) => {
+            if state.busy {
+                return;
+            }
+            let Some(drive) = state.drives.get(idx).cloned() else {
+                return;
+            };
+            let policy = evaluate_drive_op_policy(&drive);
+            if !policy.can_rename {
+                let msg = policy
+                    .rename_reason
+                    .unwrap_or("Bu disk yeniden adlandırılamaz.")
+                    .to_string();
+                state.push_log(LogTone::Warn, msg.clone());
+                show_warn(state.hwnd, "Yeniden Adlandırılamadı", &msg);
+                return;
+            }
+            let max_len = max_volume_label_chars(&drive.filesystem);
+            let prompt = format!(
+                "Yeni disk adı ({} — en fazla {} karakter, boş bırakırsanız temizlenir):",
+                drive.filesystem, max_len
+            );
+            let Some(new_name) = prompt_single_input(
+                state.hwnd,
+                &format!("{}:\\ Yeniden Adlandır", drive.letter),
+                &prompt,
+                &drive.label,
+                false,
+            ) else {
+                return;
+            };
+            let validated = match validate_volume_label(&drive.filesystem, &new_name) {
+                Ok(v) => v,
+                Err(err) => {
+                    state.push_log(LogTone::Warn, err.clone());
+                    show_warn(state.hwnd, "Geçersiz Disk Adı", &err);
+                    return;
+                }
+            };
+            match rename_drive_volume(&drive, &validated) {
+                Ok(applied) => {
+                    let shown = if applied.is_empty() {
+                        "(etiketsiz)".to_string()
+                    } else {
+                        applied
+                    };
+                    state.push_log(
+                        LogTone::Success,
+                        format!("{}:\\ disk adı güncellendi: {shown}", drive.letter),
+                    );
+                    trigger_refresh(state);
+                }
+                Err(err) => {
+                    state.push_log(LogTone::Error, err.clone());
+                    show_warn(state.hwnd, "Yeniden Adlandırma Hatası", &err);
+                }
+            }
+        }
+        ActionId::DiskCtxFormat(idx) => {
+            if state.busy {
+                return;
+            }
+            let Some(drive) = state.drives.get(idx).cloned() else {
+                return;
+            };
+            let policy = evaluate_drive_op_policy(&drive);
+            if !policy.can_format {
+                let msg = policy
+                    .format_reason
+                    .unwrap_or("Bu disk biçimlendirilemez.")
+                    .to_string();
+                state.push_log(LogTone::Warn, msg.clone());
+                show_warn(state.hwnd, "Biçimlendirilemiyor", &msg);
+                return;
+            }
+            let confirm_msg = format!(
+                "{}:\\ ({} — {}, {}) sürücüsü için Windows Biçimlendirme penceresi açılacak.\n\nBiçimlendirme işlemi sürücüdeki TÜM VERİLERİ KALICI OLARAK SİLER.\nDevam etmek istediğinize emin misiniz?",
+                drive.letter,
+                drive.label,
+                drive.filesystem,
+                format_bytes(drive.total_bytes)
+            );
+            if !ask_yes_no(state.hwnd, "Biçimlendirme Onayı", &confirm_msg) {
+                state.push_log(
+                    LogTone::Info,
+                    format!("{}:\\ biçimlendirme iptal edildi.", drive.letter),
+                );
+                unsafe { InvalidateRect(state.hwnd, null(), 0) };
+                return;
+            }
+            state.busy = true;
+            state.busy_label = format!(
+                "{}:\\ Windows biçimlendirme penceresi açık...",
+                drive.letter
+            );
+            let hwnd = state.hwnd;
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+            std::thread::spawn(move || {
+                let result = open_windows_format_dialog(&drive);
+                post_worker_event(
+                    hwnd,
+                    WorkerEvent::DriveFormatFinished {
+                        letter: drive.letter,
+                        result,
+                    },
+                );
+            });
+        }
+        ActionId::DiskCtxProperties(idx) => {
+            let Some(drive) = state.drives.get(idx).cloned() else {
+                return;
+            };
+            match open_drive_properties(state.hwnd, &drive) {
+                Ok(()) => state.push_log(
+                    LogTone::Info,
+                    format!("{}:\\ Windows özellikleri açıldı.", drive.letter),
+                ),
+                Err(e) => {
+                    state.push_log(LogTone::Error, e.clone());
+                    show_warn(state.hwnd, "Özellikler Açılamadı", &e);
+                }
+            }
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
+        ActionId::DiskCtxDiskMgmt => {
+            match open_disk_management() {
+                Ok(()) => state.push_log(
+                    LogTone::Info,
+                    "Windows Disk Yönetimi (diskmgmt.msc) açıldı.",
+                ),
+                Err(e) => {
+                    state.push_log(LogTone::Error, e.clone());
+                    show_warn(state.hwnd, "Disk Yönetimi Açılamadı", &e);
+                }
+            }
+            unsafe { InvalidateRect(state.hwnd, null(), 0) };
+        }
+        ActionId::DiskCtxEject(idx) => {
+            if state.busy {
+                return;
+            }
+            let Some(drive) = state.drives.get(idx).cloned() else {
+                return;
+            };
+            let policy = evaluate_drive_op_policy(&drive);
+            if !policy.can_eject {
+                let msg = policy
+                    .eject_reason
+                    .unwrap_or("Bu disk güvenli çıkarılamıyor.")
+                    .to_string();
+                state.push_log(LogTone::Warn, msg.clone());
+                show_warn(state.hwnd, "Güvenli Çıkarılamadı", &msg);
+                return;
+            }
+            state.busy = true;
+            state.busy_label = format!("{}:\\ güvenli çıkarılıyor...", drive.letter);
+            let hwnd = state.hwnd;
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+            std::thread::spawn(move || {
+                let result = safe_eject_drive(&drive);
+                post_worker_event(
+                    hwnd,
+                    WorkerEvent::DriveEjectFinished {
+                        letter: drive.letter,
+                        result,
+                    },
+                );
+            });
+        }
         ActionId::RetryMandatoryUpdate
         | ActionId::ExitApp
         | ActionId::WindowMinimize
@@ -1344,6 +1570,7 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
         WorkerEvent::DrivesRefreshed(scan_res) => {
             state.busy = false;
             state.busy_label.clear();
+            state.disk_context_menu = None;
             let prev_letter = if state.user_selected_drive {
                 state.selected_drive().map(|d| d.letter)
             } else {
@@ -1558,6 +1785,58 @@ fn handle_worker_event(state: &mut AppState, ev: WorkerEvent) {
                     );
                 }
                 Err(e) => state.push_log(LogTone::Error, format!("Aşı hatası: {e}")),
+            }
+        }
+        WorkerEvent::DriveFormatFinished { letter, result } => {
+            state.busy = false;
+            state.busy_label.clear();
+            match result {
+                Ok(FormatOutcome::Completed) => {
+                    state.push_log(
+                        LogTone::Success,
+                        format!("{letter}:\\ Windows biçimlendirmesi tamamlandı."),
+                    );
+                    trigger_refresh(state);
+                    return;
+                }
+                Ok(FormatOutcome::Cancelled) => {
+                    state.push_log(
+                        LogTone::Info,
+                        format!("{letter}:\\ biçimlendirme penceresi kapatıldı."),
+                    );
+                }
+                Err(err) => {
+                    state.push_log(LogTone::Error, format!("{letter}:\\ biçimlendirme: {err}"));
+                    show_warn(state.hwnd, "Biçimlendirme Hatası", &err);
+                }
+            }
+        }
+        WorkerEvent::DriveEjectFinished { letter, result } => {
+            state.busy = false;
+            state.busy_label.clear();
+            match result {
+                Ok(EjectOutcome::Ejected) => {
+                    state.push_log(
+                        LogTone::Success,
+                        format!("{letter}:\\ güvenle ayrıldı; cihazı çıkarabilirsiniz."),
+                    );
+                    trigger_refresh(state);
+                    return;
+                }
+                Ok(EjectOutcome::OpenedSafelyRemoveUi) => {
+                    state.push_log(
+                        LogTone::Info,
+                        format!(
+                            "{letter}:\\ için Windows Donanımı Güvenle Kaldır penceresi açıldı."
+                        ),
+                    );
+                    trigger_refresh(state);
+                    return;
+                }
+                Err(err) => {
+                    state.push_log(LogTone::Error, format!("{letter}:\\ çıkarma: {err}"));
+                    show_warn(state.hwnd, "Güvenli Çıkarma Hatası", &err);
+                }
             }
         }
         WorkerEvent::UpdateChecked {
@@ -2564,8 +2843,21 @@ fn render_tab_disks(
         scalef(6.0, dpi),
     );
 
-    let list_y = hdr_y + scale(34, dpi);
     let card_w = w - pad * 2;
+    canvas.draw_text_ellipsis(
+        "Sağ tık: Biçimlendir, Yeniden Adlandır, Özellikler, Çıkar",
+        pad as f32,
+        (hdr_y + scale(23, dpi)) as f32,
+        card_w as f32,
+        scale(16, dpi) as f32,
+        scalef(10.0, dpi),
+        false,
+        theme::p().text_muted,
+        false,
+        true,
+    );
+
+    let list_y = hdr_y + scale(44, dpi);
     let card_h = scale(74, dpi);
     let gap = scale(10, dpi);
 
@@ -2801,6 +3093,281 @@ fn render_tab_disks(
                     true,
                 );
                 px += cw + scale(6, dpi);
+            }
+        }
+    } else if let Some(last) = state.logs.back() {
+        let col = match last.tone {
+            LogTone::Info => theme::p().text_muted,
+            LogTone::Success => theme::p().success_green,
+            LogTone::Warn => theme::p().warn_amber,
+            LogTone::Error => theme::p().danger_red,
+        };
+        let hint_y = bottom - scale(24, dpi);
+        let text = if state.busy && !state.busy_label.is_empty() {
+            &state.busy_label
+        } else {
+            &last.text
+        };
+        let text_col = if state.busy && !state.busy_label.is_empty() {
+            theme::p().accent_cyan
+        } else {
+            col
+        };
+        canvas.draw_text_ellipsis(
+            text,
+            pad as f32,
+            hint_y as f32,
+            card_w as f32,
+            scale(20, dpi) as f32,
+            scalef(11.0, dpi),
+            false,
+            text_col,
+            true,
+            true,
+        );
+    }
+}
+
+fn is_disk_ctx_action(action: ActionId) -> bool {
+    matches!(
+        action,
+        ActionId::DiskCtxOpenExplorer(_)
+            | ActionId::DiskCtxToggleProtect(_)
+            | ActionId::DiskCtxRename(_)
+            | ActionId::DiskCtxFormat(_)
+            | ActionId::DiskCtxProperties(_)
+            | ActionId::DiskCtxDiskMgmt
+            | ActionId::DiskCtxEject(_)
+    )
+}
+
+fn disk_context_menu_size(dpi: u32) -> (i32, i32) {
+    (scale(232, dpi), scale(262, dpi))
+}
+
+fn render_disk_context_menu(state: &mut AppState, canvas: &GpCanvas, menu: DiskContextMenu) {
+    let Some(drive) = state.drives.get(menu.drive_idx).cloned() else {
+        state.disk_context_menu = None;
+        return;
+    };
+    let dpi = state.dpi;
+    let policy = evaluate_drive_op_policy(&drive);
+    let is_protected = classify_protection_mode(&drive).is_protected();
+
+    canvas.fill_round_rect(
+        (menu.x + scale(3, dpi)) as f32,
+        (menu.y + scale(4, dpi)) as f32,
+        menu.w as f32,
+        menu.h as f32,
+        scalef(10.0, dpi),
+        theme::with_alpha(0x0000_0000, 115),
+    );
+    canvas.fill_round_rect(
+        menu.x as f32,
+        menu.y as f32,
+        menu.w as f32,
+        menu.h as f32,
+        scalef(10.0, dpi),
+        theme::p().bg_card,
+    );
+    canvas.draw_round_rect(
+        menu.x as f32,
+        menu.y as f32,
+        menu.w as f32,
+        menu.h as f32,
+        scalef(10.0, dpi),
+        theme::p().border_active,
+        1.2,
+    );
+
+    let pad_x = scale(10, dpi);
+    let row_w = menu.w - pad_x * 2;
+    let hdr_txt = format!("{}:\\  {}", drive.letter, drive.label);
+    canvas.draw_text_ellipsis(
+        &hdr_txt,
+        (menu.x + pad_x + scale(4, dpi)) as f32,
+        (menu.y + scale(7, dpi)) as f32,
+        (row_w - scale(8, dpi)) as f32,
+        scale(18, dpi) as f32,
+        scalef(10.0, dpi),
+        true,
+        theme::p().text_muted,
+        false,
+        true,
+    );
+
+    let mut cur_y = menu.y + scale(27, dpi);
+    let row_h = scale(30, dpi);
+    let div_h = scale(9, dpi);
+
+    enum CtxEntry<'a> {
+        Item {
+            label: &'a str,
+            badge: Option<&'a str>,
+            action: ActionId,
+            enabled: bool,
+            accent_col: Option<u32>,
+        },
+        Divider,
+    }
+
+    let protect_lbl = if is_protected {
+        "Korumayı Kapat"
+    } else {
+        "Korumayı Aç"
+    };
+    let ro_badge = if drive.volume_is_read_only {
+        Some("Korumalı")
+    } else if !policy.can_format {
+        Some("Engelli")
+    } else {
+        None
+    };
+    let rename_badge = if drive.volume_is_read_only {
+        Some("Korumalı")
+    } else if !policy.can_rename {
+        Some("Engelli")
+    } else {
+        None
+    };
+
+    let entries = [
+        CtxEntry::Item {
+            label: "Explorer'da Aç",
+            badge: None,
+            action: ActionId::DiskCtxOpenExplorer(menu.drive_idx),
+            enabled: true,
+            accent_col: None,
+        },
+        CtxEntry::Item {
+            label: protect_lbl,
+            badge: None,
+            action: ActionId::DiskCtxToggleProtect(menu.drive_idx),
+            enabled: !state.busy,
+            accent_col: Some(if is_protected {
+                theme::p().accent_cyan
+            } else {
+                theme::p().success_green
+            }),
+        },
+        CtxEntry::Divider,
+        CtxEntry::Item {
+            label: "Yeniden Adlandır...",
+            badge: rename_badge,
+            action: ActionId::DiskCtxRename(menu.drive_idx),
+            enabled: !state.busy && policy.can_rename,
+            accent_col: None,
+        },
+        CtxEntry::Item {
+            label: "Biçimlendir (Windows)...",
+            badge: ro_badge,
+            action: ActionId::DiskCtxFormat(menu.drive_idx),
+            enabled: !state.busy && policy.can_format,
+            accent_col: Some(theme::p().warn_amber),
+        },
+        CtxEntry::Item {
+            label: "Özellikler (Windows)...",
+            badge: None,
+            action: ActionId::DiskCtxProperties(menu.drive_idx),
+            enabled: true,
+            accent_col: None,
+        },
+        CtxEntry::Divider,
+        CtxEntry::Item {
+            label: "Disk Yönetimi (diskmgmt)",
+            badge: None,
+            action: ActionId::DiskCtxDiskMgmt,
+            enabled: true,
+            accent_col: None,
+        },
+        CtxEntry::Item {
+            label: "Güvenli Çıkar",
+            badge: if !policy.can_eject {
+                Some("Engelli")
+            } else {
+                None
+            },
+            action: ActionId::DiskCtxEject(menu.drive_idx),
+            enabled: !state.busy && policy.can_eject,
+            accent_col: None,
+        },
+    ];
+
+    for entry in entries {
+        match entry {
+            CtxEntry::Divider => {
+                let ly = (cur_y + div_h / 2) as f32;
+                canvas.draw_line_round(
+                    (menu.x + pad_x) as f32,
+                    ly,
+                    (menu.x + menu.w - pad_x) as f32,
+                    ly,
+                    theme::p().border_subtle,
+                    1.0,
+                );
+                cur_y += div_h;
+            }
+            CtxEntry::Item {
+                label,
+                badge,
+                action,
+                enabled,
+                accent_col,
+            } => {
+                let hovered = enabled && state.hovered_action == Some(action);
+                if hovered {
+                    canvas.fill_round_rect(
+                        (menu.x + scale(6, dpi)) as f32,
+                        cur_y as f32,
+                        (menu.w - scale(12, dpi)) as f32,
+                        row_h as f32,
+                        scalef(6.5, dpi),
+                        theme::p().bg_card_hover,
+                    );
+                }
+                let text_col = if !enabled {
+                    theme::p().text_muted
+                } else if hovered {
+                    accent_col.unwrap_or(theme::p().accent_cyan)
+                } else {
+                    accent_col.unwrap_or(theme::p().text_primary)
+                };
+                let badge_w = if badge.is_some() { scale(58, dpi) } else { 0 };
+                canvas.draw_text_ellipsis(
+                    label,
+                    (menu.x + pad_x + scale(4, dpi)) as f32,
+                    cur_y as f32,
+                    (row_w - badge_w - scale(8, dpi)) as f32,
+                    row_h as f32,
+                    scalef(11.5, dpi),
+                    false,
+                    text_col,
+                    false,
+                    true,
+                );
+                if let Some(b) = badge {
+                    canvas.draw_text_ellipsis(
+                        b,
+                        (menu.x + menu.w - pad_x - badge_w) as f32,
+                        cur_y as f32,
+                        badge_w as f32,
+                        row_h as f32,
+                        scalef(9.5, dpi),
+                        false,
+                        theme::p().text_muted,
+                        false,
+                        true,
+                    );
+                }
+                state.hitboxes.push(HitBox {
+                    x: menu.x + scale(6, dpi),
+                    y: cur_y,
+                    w: menu.w - scale(12, dpi),
+                    h: row_h,
+                    action,
+                    enabled,
+                });
+                cur_y += row_h;
             }
         }
     }
@@ -4647,6 +5214,12 @@ fn render_ui(state: &mut AppState, hdc: windows_sys::Win32::Graphics::Gdi::HDC) 
 
     render_bottom_nav(state, &canvas, w, h);
 
+    if state.active_tab == NavTab::Disks {
+        if let Some(menu) = state.disk_context_menu {
+            render_disk_context_menu(state, &canvas, menu);
+        }
+    }
+
     if state.mandatory_update.is_some() {
         render_mandatory_update_overlay(state, &canvas, w, h);
     }
@@ -4868,6 +5441,10 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
+            if state.disk_context_menu.is_some() {
+                state.disk_context_menu = None;
+                InvalidateRect(hwnd, null(), 0);
+            }
             if state.mandatory_update.is_none()
                 && state.active_tab == NavTab::Disks
                 && state.drives.len() > 3
@@ -4880,6 +5457,22 @@ unsafe extern "system" fn main_wnd_proc(
                     state.scroll_offset -= 1;
                     InvalidateRect(hwnd, null(), 0);
                 }
+            }
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam == VK_ESCAPE && state.disk_context_menu.is_some() {
+                state.disk_context_menu = None;
+                state.hovered_action = None;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            if state.disk_context_menu.is_some() {
+                state.disk_context_menu = None;
+                state.hovered_action = None;
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -4898,11 +5491,16 @@ unsafe extern "system" fn main_wnd_proc(
                 x: (lparam & 0xFFFF) as i16 as i32,
                 y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
             };
+            let menu_open = state.disk_context_menu.is_some();
             let new_hover = state
                 .hitboxes
                 .iter()
                 .rev()
-                .find(|hb| hb.enabled && hb.contains(pt.x, pt.y))
+                .find(|hb| {
+                    hb.enabled
+                        && (!menu_open || is_disk_ctx_action(hb.action))
+                        && hb.contains(pt.x, pt.y)
+                })
                 .map(|hb| hb.action);
             if new_hover != state.hovered_action {
                 state.hovered_action = new_hover;
@@ -4927,6 +5525,34 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONDOWN => {
             let px = (lparam & 0xFFFF) as i16 as i32;
             let py = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(menu) = state.disk_context_menu {
+                let inside_menu = px >= menu.x
+                    && px <= menu.x + menu.w
+                    && py >= menu.y
+                    && py <= menu.y + menu.h;
+                let clicked_ctx = if inside_menu {
+                    state
+                        .hitboxes
+                        .iter()
+                        .rev()
+                        .find(|hb| {
+                            hb.enabled && is_disk_ctx_action(hb.action) && hb.contains(px, py)
+                        })
+                        .map(|hb| hb.action)
+                } else {
+                    None
+                };
+                state.disk_context_menu = None;
+                state.hovered_action = None;
+                InvalidateRect(hwnd, null(), 0);
+                if let Some(action) = clicked_ctx {
+                    if state.settings.enable_ui_sounds {
+                        sound::play_click();
+                    }
+                    handle_action(state, action);
+                }
+                return 0;
+            }
             let clicked = state
                 .hitboxes
                 .iter()
@@ -4943,6 +5569,61 @@ unsafe extern "system" fn main_wnd_proc(
                     sound::play_click();
                 }
                 handle_action(state, action);
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            if state.active_tab == NavTab::Disks && state.mandatory_update.is_none() {
+                let px = (lparam & 0xFFFF) as i16 as i32;
+                let py = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let target_idx = state
+                    .hitboxes
+                    .iter()
+                    .rev()
+                    .find_map(|hb| match hb.action {
+                        ActionId::SelectDrive(idx) if hb.enabled && hb.contains(px, py) => {
+                            Some(idx)
+                        }
+                        _ => None,
+                    });
+                if let Some(idx) = target_idx {
+                    if idx < state.drives.len() {
+                        state.selected_idx = idx;
+                        state.user_selected_drive = true;
+                        let (menu_w, menu_h) = disk_context_menu_size(state.dpi);
+                        let margin = scale(10, state.dpi);
+                        let cw = state.client_w.max(420);
+                        let ch = state.client_h.max(580);
+                        let mx = if px + menu_w > cw - margin {
+                            (px - menu_w).max(margin)
+                        } else {
+                            px.max(margin)
+                        };
+                        let my = if py + menu_h > ch - margin {
+                            (py - menu_h).max(margin)
+                        } else {
+                            py.max(margin)
+                        };
+                        state.disk_context_menu = Some(DiskContextMenu {
+                            drive_idx: idx,
+                            x: mx,
+                            y: my,
+                            w: menu_w,
+                            h: menu_h,
+                        });
+                        state.hovered_action = None;
+                        if state.settings.enable_ui_sounds {
+                            sound::play_click();
+                        }
+                        InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
+                }
+            }
+            if state.disk_context_menu.is_some() {
+                state.disk_context_menu = None;
+                state.hovered_action = None;
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -5062,6 +5743,7 @@ pub fn run_gui() -> Result<(), String> {
         integrity_drive_letter: None,
         integrity_is_verify: false,
         last_scan: None,
+        disk_context_menu: None,
         logs: initial_logs,
         hitboxes: Vec::new(),
         hovered_action: None,
