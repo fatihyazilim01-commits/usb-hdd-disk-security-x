@@ -528,6 +528,8 @@ pub fn enumerate_drives_with_scope() -> DriveScanResult {
         let has_autorun_vaccine = vaccine::has_autorun_vaccine(&root_path);
         let has_drive_pin = pin::drive_pin_exists(&root_path);
         let quarantine_count = vaccine::list_quarantined_items(&root_path).len();
+        let ntfs_acl_locked = filesystem.eq_ignore_ascii_case("NTFS")
+            && acl::is_ntfs_volume_acl_locked(&root_path);
 
         let mut info = DriveInfo {
             letter,
@@ -558,7 +560,7 @@ pub fn enumerate_drives_with_scope() -> DriveScanResult {
             same_disk_as_running_exe,
             has_manifest: false,
             has_autorun_vaccine,
-            ntfs_acl_locked: false,
+            ntfs_acl_locked,
             has_drive_pin,
             quarantine_count,
             disk_partition_count: 1,
@@ -1012,13 +1014,32 @@ pub fn set_drive_protection(
         std::thread::sleep(std::time::Duration::from_millis(180));
         let now_ro = query_volume_is_read_only_now(&drive.root_path);
 
-        if !now_ro && is_ntfs {
-            let _ = acl::unlock_ntfs_volume(&drive.root_path);
+        // Always try to remove our NTFS DENY lock when present, even if the volume still
+        // reports read-only (e.g. app running from this USB under WinPE / Sergei Strelec).
+        let mut acl_err: Option<String> = None;
+        if is_ntfs && acl::is_ntfs_volume_acl_locked(&drive.root_path) {
+            if let Err(e) = acl::unlock_ntfs_volume(&drive.root_path) {
+                acl_err = Some(e);
+            }
+        }
+        let acl_still_locked = is_ntfs && acl::is_ntfs_volume_acl_locked(&drive.root_path);
+
+        if !now_ro && acl_still_locked {
+            return Err(format!(
+                "{}:\\ salt-okunur bayrağı kaldırıldı ancak NTFS izin kilidi (Everyone yazma engeli) kaldırılamadı: {}. Programı yönetici olarak çalıştırıp tekrar deneyin.",
+                drive.letter,
+                acl_err.unwrap_or_else(|| "bilinmeyen hata".to_string())
+            ));
         }
 
         let detail_message = if !now_ro {
             format!(
                 "{}:\\ Bakım Moduna alındı (Yazılabilir). Artık program ekleyip silebilir veya Defender taraması yapabilirsiniz.",
+                drive.letter
+            )
+        } else if acl_still_locked {
+            format!(
+                "{}:\\ koruma bayrağı kaldırıldı ancak hacim hâlâ salt-okunur bağlı olduğu için NTFS izin kilidi kaldırılamadı. Diski çıkarıp takın ve 'Korumayı durdur'u tekrar çalıştırın.",
                 drive.letter
             )
         } else {
@@ -1028,10 +1049,11 @@ pub fn set_drive_protection(
             )
         };
 
+        let fully_open = !now_ro && !acl_still_locked;
         Ok(ProtectionOpResult {
             enabled: false,
-            active_immediately: !now_ro,
-            pending_remount: now_ro,
+            active_immediately: fully_open,
+            pending_remount: !fully_open,
             gpt_portable: drive.partition_style == PartitionStyle::Gpt,
             ntfs_acl_applied: false,
             portable_pin_stamped: false,
@@ -1128,15 +1150,36 @@ pub fn set_whole_disk_protection(
 
     let mut verified_count = 0usize;
     let mut part_labels = Vec::with_capacity(siblings.len());
+    let mut acl_failures = Vec::new();
     for s in &siblings {
         let now_ro = query_volume_is_read_only_now(&s.root_path);
-        if !enable && !now_ro && s.filesystem.eq_ignore_ascii_case("NTFS") {
-            let _ = acl::unlock_ntfs_volume(&s.root_path);
+        let is_ntfs_s = s.filesystem.eq_ignore_ascii_case("NTFS");
+        let mut acl_locked_after = false;
+        let mut acl_err: Option<String> = None;
+        if !enable && is_ntfs_s && acl::is_ntfs_volume_acl_locked(&s.root_path) {
+            if let Err(e) = acl::unlock_ntfs_volume(&s.root_path) {
+                acl_err = Some(e);
+            }
+            acl_locked_after = acl::is_ntfs_volume_acl_locked(&s.root_path);
         }
-        if (enable && now_ro) || (!enable && !now_ro) {
+        if !enable && !now_ro && acl_locked_after {
+            acl_failures.push(format!(
+                "{}:\\ ({})",
+                s.letter,
+                acl_err.unwrap_or_else(|| "bilinmeyen hata".to_string())
+            ));
+        }
+        if (enable && now_ro) || (!enable && !now_ro && !acl_locked_after) {
             verified_count += 1;
         }
         part_labels.push(format!("{}:\\ ({})", s.letter, s.filesystem));
+    }
+
+    if !acl_failures.is_empty() {
+        return Err(format!(
+            "Salt-okunur bayrağı kaldırıldı ancak NTFS izin kilidi (Everyone yazma engeli) açılamadı: {}. Programı yönetici olarak çalıştırıp tekrar deneyin.",
+            acl_failures.join(", ")
+        ));
     }
 
     let pin_note = if portable_pin_stamped {

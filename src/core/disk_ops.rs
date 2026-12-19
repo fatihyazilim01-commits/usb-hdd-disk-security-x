@@ -72,7 +72,9 @@ pub fn evaluate_drive_op_policy(drive: &DriveInfo) -> DriveOpPolicy {
         };
     }
 
-    let (can_rename, rename_reason) = if drive.volume_is_read_only {
+    let is_write_locked = drive.volume_is_read_only || drive.ntfs_acl_locked;
+
+    let (can_rename, rename_reason) = if is_write_locked {
         (false, Some("Önce korumayı kapatın"))
     } else {
         (true, None)
@@ -80,7 +82,7 @@ pub fn evaluate_drive_op_policy(drive: &DriveInfo) -> DriveOpPolicy {
 
     let (can_format, format_reason) = if drive.running_from_this_drive {
         (false, Some("Uygulama bu diskten çalışıyor"))
-    } else if drive.volume_is_read_only {
+    } else if is_write_locked {
         (false, Some("Önce korumayı kapatın"))
     } else {
         (true, None)
@@ -471,6 +473,11 @@ mod tests {
         assert!(!p.can_rename && !p.can_format && p.can_eject);
 
         d.volume_is_read_only = false;
+        d.ntfs_acl_locked = true;
+        let p = evaluate_drive_op_policy(&d);
+        assert!(!p.can_rename && !p.can_format && p.can_eject);
+
+        d.ntfs_acl_locked = false;
         d.running_from_this_drive = true;
         let p = evaluate_drive_op_policy(&d);
         assert!(p.can_rename && !p.can_format && !p.can_eject);

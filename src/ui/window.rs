@@ -793,7 +793,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
                         .drives
                         .iter()
                         .find(|d| d.letter == *letter)
-                        .map(|d| d.volume_is_read_only)
+                        .map(|d| d.volume_is_read_only || d.ntfs_acl_locked)
                         .unwrap_or(false);
                     if is_ro {
                         locked_letters.push(format!("{letter}:\\"));
@@ -1120,7 +1120,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let Some(drive) = state.selected_drive().cloned() else {
                 return;
             };
-            if drive.volume_is_read_only {
+            if drive.volume_is_read_only || drive.ntfs_acl_locked {
                 state.push_log(
                     LogTone::Warn,
                     "Temizlik için önce Bakım Modunu (korumayı durdur) açın.",
@@ -1204,7 +1204,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let Some(drive) = state.selected_drive().cloned() else {
                 return;
             };
-            if drive.volume_is_read_only {
+            if drive.volume_is_read_only || drive.ntfs_acl_locked {
                 state.push_log(
                     LogTone::Warn,
                     "Karantina yönetimi için önce Bakım Modunu (korumayı durdur) açın.",
@@ -1295,7 +1295,7 @@ fn handle_action(state: &mut AppState, action: ActionId) {
             let Some(drive) = state.selected_drive().cloned() else {
                 return;
             };
-            if drive.volume_is_read_only {
+            if drive.volume_is_read_only || drive.ntfs_acl_locked {
                 state.push_log(LogTone::Warn, "Autorun aşısı için önce korumayı durdurun.");
                 unsafe { InvalidateRect(state.hwnd, null(), 0) };
                 return;
@@ -2199,7 +2199,10 @@ fn render_header_and_banner(
             ProtectionMode::ProtectedGptPortable | ProtectionMode::ProtectedMbrLocal => {
                 (theme::p().status_on_bg, theme::p().status_on_fg, "Korumalı")
             }
-            ProtectionMode::ProtectedAclOnly | ProtectionMode::PendingRemount => {
+            ProtectionMode::ProtectedAclOnly => {
+                (theme::p().status_wait_bg, theme::p().status_wait_fg, "NTFS Kilitli")
+            }
+            ProtectionMode::PendingRemount => {
                 (theme::p().status_wait_bg, theme::p().status_wait_fg, "Beklemede")
             }
             ProtectionMode::WritableMaintenance => {
@@ -2493,8 +2496,8 @@ fn render_tab_protect(
             ProtectionMode::ProtectedAclOnly => (
                 OrbVisualState::Pending,
                 5.2f32,
-                "Kısmi Koruma",
-                "Tam Defender engeli için salt-okunur kilidi başlatın".to_string(),
+                "NTFS Kilidi Aktif",
+                "NTFS yazma kilidi aktif • Kaldırmak için Korumayı durdur'a tıklayın".to_string(),
             ),
             ProtectionMode::PendingRemount => (
                 OrbVisualState::Pending,
@@ -2940,7 +2943,10 @@ fn render_tab_disks(
             ProtectionMode::ProtectedGptPortable | ProtectionMode::ProtectedMbrLocal => {
                 (theme::p().status_on_bg, theme::p().status_on_fg, "Korumalı")
             }
-            ProtectionMode::ProtectedAclOnly | ProtectionMode::PendingRemount => {
+            ProtectionMode::ProtectedAclOnly => {
+                (theme::p().status_wait_bg, theme::p().status_wait_fg, "NTFS Kilitli")
+            }
+            ProtectionMode::PendingRemount => {
                 (theme::p().status_wait_bg, theme::p().status_wait_fg, "Beklemede")
             }
             ProtectionMode::WritableMaintenance => {
@@ -3216,14 +3222,14 @@ fn render_disk_context_menu(state: &mut AppState, canvas: &GpCanvas, menu: DiskC
     } else {
         "Korumayı Aç"
     };
-    let ro_badge = if drive.volume_is_read_only {
+    let ro_badge = if drive.volume_is_read_only || drive.ntfs_acl_locked {
         Some("Korumalı")
     } else if !policy.can_format {
         Some("Engelli")
     } else {
         None
     };
-    let rename_badge = if drive.volume_is_read_only {
+    let rename_badge = if drive.volume_is_read_only || drive.ntfs_acl_locked {
         Some("Korumalı")
     } else if !policy.can_rename {
         Some("Engelli")
@@ -3403,7 +3409,10 @@ fn render_tab_tools(
     );
 
     let not_busy = !state.busy && sel.is_some();
-    let writable = sel.as_ref().map(|d| !d.volume_is_read_only).unwrap_or(false);
+    let writable = sel
+        .as_ref()
+        .map(|d| !d.volume_is_read_only && !d.ntfs_acl_locked)
+        .unwrap_or(false);
     let has_manifest = sel.as_ref().map(|d| d.has_manifest).unwrap_or(false);
     let has_vaccine = sel.as_ref().map(|d| d.has_autorun_vaccine).unwrap_or(false);
     let q_count = sel.as_ref().map(|d| d.quarantine_count).unwrap_or(0);
