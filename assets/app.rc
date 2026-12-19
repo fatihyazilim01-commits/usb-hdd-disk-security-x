@@ -4,8 +4,8 @@
 1 24 "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,12,1,0
-PRODUCTVERSION 1,12,1,0
+FILEVERSION 1,12,2,0
+PRODUCTVERSION 1,12,2,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "USB HDD DISK SECURITY X"
             VALUE "FileDescription", "USB HDD DISK SECURITY X - USB & External HDD Write-Protection Guard"
-            VALUE "FileVersion", "1.12.1.0"
+            VALUE "FileVersion", "1.12.2.0"
             VALUE "InternalName", "UsbHddDiskSecurityX.exe"
             VALUE "LegalCopyright", "MIT License - USB HDD DISK SECURITY X"
             VALUE "OriginalFilename", "UsbHddDiskSecurityX.exe"
             VALUE "ProductName", "USB HDD DISK SECURITY X"
-            VALUE "ProductVersion", "1.12.1.0"
+            VALUE "ProductVersion", "1.12.2.0"
         END
     END
     BLOCK "VarFileInfo"
